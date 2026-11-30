@@ -20,14 +20,133 @@ static PyObject *py_write_navigation_sidecar(PyObject *self, PyObject *args) {
     }
     return PyBool_FromLong(result);
 }
+static PyObject *vec_cosim_enable(PyObject *self, PyObject *args);
+static PyObject *vec_cosim_num_partner_slots(PyObject *self, PyObject *args);
+static PyObject *vec_cosim_set_partners(PyObject *self, PyObject *args);
+static PyObject *vec_cosim_set_ego(PyObject *self, PyObject *args);
+static PyObject *vec_cosim_get_ego_state(PyObject *self, PyObject *args);
+static PyObject *vec_cosim_publish_observations(PyObject *self, PyObject *args);
+static PyObject *vec_cosim_snapshot(PyObject *self, PyObject *args);
+static PyObject *vec_cosim_restore(PyObject *self, PyObject *args);
 #define MY_METHODS                                                                                                     \
     {"gui_take_map_request", py_gui_take_map_request, METH_NOARGS,                                                     \
      "Pop the interactive viewer's pending map change (-1 previous, +1 next, 0 none)"},                                \
         {"write_navigation_sidecar", py_write_navigation_sidecar, METH_VARARGS,                                        \
          "write_navigation_sidecar(map_file, overwrite=False) -> bool: write the map-intrinsic map_XXX.znavi of a "    \
          "legacy "                                                                                                     \
-         "map; returns False when it exists and overwrite is False"}
+         "map; returns False when it exists and overwrite is False"},                                                  \
+        {"vec_cosim_enable", vec_cosim_enable, METH_VARARGS, "Enable co-simulation on a single-env SDC-only vec env"}, \
+        {"vec_cosim_num_partner_slots", vec_cosim_num_partner_slots, METH_VARARGS, "Number of partner slots"},         \
+        {"vec_cosim_set_partners", vec_cosim_set_partners, METH_VARARGS,                                               \
+         "vec_cosim_set_partners(vec, states (n,7) float32, types (n,) int32)"},                                       \
+        {"vec_cosim_set_ego", vec_cosim_set_ego, METH_VARARGS,                                                         \
+         "vec_cosim_set_ego(vec, x, y, heading, vx, vy, yaw_rate, a_long, a_lat, steering_angle)"},                    \
+        {"vec_cosim_get_ego_state", vec_cosim_get_ego_state, METH_VARARGS,                                             \
+         "SDC (x, y, heading, vx, vy, a_long, a_lat, steering_angle)"},                                                \
+        {"vec_cosim_publish_observations", vec_cosim_publish_observations, METH_VARARGS,                               \
+         "Recompute the SDC's collision state and the observations"},                                                  \
+        {"vec_cosim_snapshot", vec_cosim_snapshot, METH_VARARGS, "Snapshot the agents, timestep and logs"},            \
+        {"vec_cosim_restore", vec_cosim_restore, METH_VARARGS, "Restore the last snapshot"}
 #include "../env_binding.h"
+
+static Drive *cosim_env(PyObject *args) {
+    if (PyTuple_Size(args) < 1) {
+        PyErr_SetString(PyExc_TypeError, "missing vec env handle");
+        return NULL;
+    }
+    VecEnv *vec = unpack_vecenv(args);
+    if (!vec)
+        return NULL;
+    if (vec->num_envs != 1) {
+        PyErr_SetString(PyExc_ValueError, "co-simulation requires exactly one env");
+        return NULL;
+    }
+    return vec->envs[0];
+}
+
+static PyObject *cosim_result(const char *error) {
+    if (error) {
+        PyErr_SetString(PyExc_RuntimeError, error);
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *vec_cosim_enable(PyObject *self, PyObject *args) {
+    Drive *env = cosim_env(args);
+    return env ? cosim_result(c_cosim_enable(env)) : NULL;
+}
+
+static PyObject *vec_cosim_num_partner_slots(PyObject *self, PyObject *args) {
+    Drive *env = cosim_env(args);
+    return env ? PyLong_FromLong(c_cosim_num_partner_slots(env)) : NULL;
+}
+
+static PyObject *vec_cosim_set_partners(PyObject *self, PyObject *args) {
+    PyObject *handle, *states_obj, *types_obj;
+    if (!PyArg_ParseTuple(args, "OOO", &handle, &states_obj, &types_obj))
+        return NULL;
+    Drive *env = cosim_env(args);
+    if (!env)
+        return NULL;
+    PyArrayObject *states =
+        (PyArrayObject *)PyArray_FROMANY(states_obj, NPY_FLOAT32, 2, 2, NPY_ARRAY_C_CONTIGUOUS | NPY_ARRAY_ALIGNED);
+    if (!states)
+        return NULL;
+    PyArrayObject *types =
+        (PyArrayObject *)PyArray_FROMANY(types_obj, NPY_INT32, 1, 1, NPY_ARRAY_C_CONTIGUOUS | NPY_ARRAY_ALIGNED);
+    if (!types) {
+        Py_DECREF(states);
+        return NULL;
+    }
+    PyObject *result = NULL;
+    npy_intp n = PyArray_DIM(states, 0);
+    if (PyArray_DIM(states, 1) != 7 || PyArray_DIM(types, 0) != n) {
+        PyErr_SetString(PyExc_ValueError, "states must be (n, 7) and types (n,)");
+    } else {
+        result = cosim_result(
+            c_cosim_set_partners(env, (int)n, (const float *)PyArray_DATA(states), (const int *)PyArray_DATA(types)));
+    }
+    Py_DECREF(states);
+    Py_DECREF(types);
+    return result;
+}
+
+static PyObject *vec_cosim_set_ego(PyObject *self, PyObject *args) {
+    PyObject *handle;
+    float x, y, heading, vx, vy, yaw_rate, a_long, a_lat, steering_angle;
+    if (!PyArg_ParseTuple(args, "Offfffffff", &handle, &x, &y, &heading, &vx, &vy, &yaw_rate, &a_long, &a_lat,
+                          &steering_angle))
+        return NULL;
+    Drive *env = cosim_env(args);
+    if (!env)
+        return NULL;
+    return cosim_result(c_cosim_set_ego(env, x, y, heading, vx, vy, yaw_rate, a_long, a_lat, steering_angle));
+}
+
+static PyObject *vec_cosim_get_ego_state(PyObject *self, PyObject *args) {
+    Drive *env = cosim_env(args);
+    if (!env)
+        return NULL;
+    float s[8];
+    c_cosim_get_ego_state(env, s);
+    return Py_BuildValue("(ffffffff)", s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]);
+}
+
+static PyObject *vec_cosim_publish_observations(PyObject *self, PyObject *args) {
+    Drive *env = cosim_env(args);
+    return env ? cosim_result(c_cosim_publish_observations(env)) : NULL;
+}
+
+static PyObject *vec_cosim_snapshot(PyObject *self, PyObject *args) {
+    Drive *env = cosim_env(args);
+    return env ? cosim_result(c_cosim_snapshot(env)) : NULL;
+}
+
+static PyObject *vec_cosim_restore(PyObject *self, PyObject *args) {
+    Drive *env = cosim_env(args);
+    return env ? cosim_result(c_cosim_restore(env)) : NULL;
+}
 
 static int my_put(Env *env, PyObject *args, PyObject *kwargs) {
     PyObject *obs = PyDict_GetItemString(kwargs, "observations");

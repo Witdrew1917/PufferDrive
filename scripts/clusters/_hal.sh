@@ -7,7 +7,7 @@ source "$(dirname "$0")/_git_state.sh" || exit 1
 zpuffer_snapshot || exit 1
 zpuffer_prepare_workdir "$ZPUFFER_COMMIT" "$ZPUFFER_DIFF_FILE" || exit 1
 
-CONTAINER="/staging/agp/containers/spicy_cuda12.2_261107.sif"
+CONTAINER="/staging/agp/containers/spicy_cuda12.2_261130.sif"
 SPICY_DATASET_ROOT="/open_datasets/waymo/data/gpudrive/spicy_bins"
 ZBIN_DATASET_ROOT="/open_datasets/waymo/data/gpudrive/bin"
 OUTPUT_DIR="/staging/agp/projects/pufferdrive/experiments"

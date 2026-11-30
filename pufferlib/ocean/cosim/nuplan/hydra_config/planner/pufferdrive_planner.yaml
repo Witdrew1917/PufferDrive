@@ -1,0 +1,16 @@
+pufferdrive_planner:
+  _target_: pufferlib.ocean.cosim.nuplan.planner.PufferDrivePlanner
+  _convert_: 'all'
+
+  checkpoint: null  # .pt state dict; null = random weights (wiring test)
+  config_ini: null  # .ini layered onto pufferlib/config/ocean/drive.ini: the checkpoint's training config
+  overrides: []  # extra section.key=value config overrides (e.g. env.dynamics_model=jerk)
+  device: cpu
+  cache_dir: ${oc.env:NUPLAN_EXP_ROOT}/pufferdrive_scenario_cache  # runtime-built scenario bins, reused across runs
+  goal_source: route_end  # route_end (val14) | mission_goal (interPlan: lane-change targets live only there)
+  map_radius: 200.0  # [m] scenario map disk around the ego
+  num_partner_slots: 31  # nearest nuPlan agents mirrored into PufferDrive each tick (MAX_AGENTS - 1)
+  rollout_steps: 10  # policy rollout per tick at 0.1 s; >= 10 covers the LQR tracker's 1 s horizon
+  horizon_seconds: 8.0  # trajectory length (constant-velocity tail after the rollout)
+  deterministic: true  # mean / argmax action instead of sampling
+  correct_route: true  # PDM (tuplan_garage) route roadblock correction before goal / route extraction

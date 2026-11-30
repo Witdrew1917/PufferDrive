@@ -20,6 +20,7 @@
 
 - [Evaluation overview](evaluation.md)
 - [WOSAC](wosac.md)
+- [nuPlan closed loop](nuplan.md)
 
 # Blog
 

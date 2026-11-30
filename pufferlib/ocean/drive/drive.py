@@ -279,7 +279,9 @@ class Drive(pufferlib.PufferEnv):
             if self.reg_mode == RegMode.KL_JOINT_ANCHOR:
                 raise ValueError("kl_joint_anchor requires discrete delta_local actions")
             if float(pid_anchor_smearing) > 0.0:
-                raise ValueError("pid_anchor_smearing requires delta_local actions (joint action indices are not ordinal)")
+                raise ValueError(
+                    "pid_anchor_smearing requires delta_local actions (joint action indices are not ordinal)"
+                )
         self.pid_target_slice = slice(-3, None) if self.record_pid_anchor else None
 
         self.num_obs = (
@@ -891,6 +893,52 @@ class Drive(pufferlib.PufferEnv):
     def scenario_ids(self) -> list[str]:
         """Return scenario ID string for each env, stripping null padding."""
         return [s.rstrip("\x00") for s in binding.vec_get_scenario_ids(self.c_envs)]
+
+    # Co-simulation (drive_cosim.h): an external simulator pushes the ego and its surroundings every tick.
+    # Requires a single env with control_mode=control_sdc_only, static partner slots and async_resets=False.
+    # All coordinates are in the scenario (map file) frame.
+
+    def cosim_enable(self):
+        binding.vec_cosim_enable(self.c_envs)
+
+    def cosim_num_partner_slots(self) -> int:
+        return binding.vec_cosim_num_partner_slots(self.c_envs)
+
+    def cosim_set_partners(self, states, types):
+        """states: (n, 7) rows of x, y, heading, vx, vy, length, width; types: (n,) VEHICLE=1/PEDESTRIAN=2/CYCLIST=3.
+        Slots beyond n are erased."""
+        states = np.ascontiguousarray(states, dtype=np.float32).reshape(-1, 7)
+        types = np.ascontiguousarray(types, dtype=np.int32).reshape(-1)
+        binding.vec_cosim_set_partners(self.c_envs, states, types)
+
+    def cosim_set_ego(self, x, y, heading, vx, vy, yaw_rate=0.0, a_long=0.0, a_lat=0.0, steering_angle=0.0):
+        """Overwrite the SDC state; vx, vy in the scenario frame, steering_angle for the PufferDrive wheelbase."""
+        binding.vec_cosim_set_ego(
+            self.c_envs,
+            float(x),
+            float(y),
+            float(heading),
+            float(vx),
+            float(vy),
+            float(yaw_rate),
+            float(a_long),
+            float(a_lat),
+            float(steering_angle),
+        )
+
+    def cosim_ego_state(self) -> dict:
+        keys = ("x", "y", "heading", "vx", "vy", "a_long", "a_lat", "steering_angle")
+        return dict(zip(keys, binding.vec_cosim_get_ego_state(self.c_envs)))
+
+    def cosim_publish_observations(self):
+        """Recompute the SDC collision/offroad state and self.observations for the pushed state."""
+        binding.vec_cosim_publish_observations(self.c_envs)
+
+    def cosim_snapshot(self):
+        binding.vec_cosim_snapshot(self.c_envs)
+
+    def cosim_restore(self):
+        binding.vec_cosim_restore(self.c_envs)
 
 
 def infer_human_actions(obj):

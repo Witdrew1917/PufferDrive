@@ -685,6 +685,15 @@ struct Drive {
     float navi_pid_speed_limit_fraction;
     float navi_pid_default_speed;
     float navi_pid_speed_lookahead_distance;
+    // Co-simulation (drive_cosim.h): an external simulator owns the world; background agents are not moved.
+    int cosim_mode;
+    int cosim_has_snapshot;
+    Entity *cosim_snapshot_entities; // value copies of the num_actors agents (array pointers shared)
+    int *cosim_snapshot_indices;
+    int cosim_snapshot_count;
+    int cosim_snapshot_timestep;
+    Log cosim_snapshot_log;
+    Log *cosim_snapshot_logs;
 };
 
 #include "zbin.h"
@@ -2051,6 +2060,12 @@ void c_close(Drive *env) {
     free(env->entities);
     free(env->active_agent_indices);
     free(env->logs);
+    free(env->cosim_snapshot_entities);
+    free(env->cosim_snapshot_indices);
+    free(env->cosim_snapshot_logs);
+    env->cosim_snapshot_entities = NULL;
+    env->cosim_snapshot_indices = NULL;
+    env->cosim_snapshot_logs = NULL;
     // GridMap cleanup
     int grid_cell_count = env->grid_map->grid_cols * env->grid_map->grid_rows;
     for (int grid_index = 0; grid_index < grid_cell_count; grid_index++) {
@@ -2995,8 +3010,8 @@ void c_step(Drive *env) {
 
     env->timestep++;
 
-    // Move background agents according to their per-agent controller.
-    for (int i = 0; i < env->static_agent_count; i++) {
+    // Move background agents according to their per-agent controller (in co-simulation they are pushed in).
+    for (int i = 0; i < env->static_agent_count && !env->cosim_mode; i++) {
         int background_idx = env->static_agent_indices[i];
         if (env->entities[background_idx].x == INVALID_POSITION)
             continue;
@@ -3383,4 +3398,5 @@ void c_collect_expert_data(Drive *env, float *expert_actions_discrete_out, float
     env->termination_mode = saved_termination_mode;
 }
 
+#include "drive_cosim.h"
 #include "drive_render.h"
