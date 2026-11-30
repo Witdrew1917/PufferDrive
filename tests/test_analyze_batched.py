@@ -1,15 +1,81 @@
 import copy
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import pandas as pd
 import torch
 
 from scripts.analyze import analyze_batched as batched
+from scripts.analyze import analyze_batched_wosac as batched_wosac
 
 
 RUN = "laveno-chalmers-university-of-technology/pufferlib/ssuuqvs3"
+
+
+class TestLocalCheckpoints(unittest.TestCase):
+    def test_local_and_wandb_inputs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            checkpoint = Path(directory) / "model with spaces.pt"
+            checkpoint.touch()
+            batch = Path(directory) / "batch.txt"
+            batch.write_text(f"'{checkpoint}' --env.navigation=1\n{RUN}\n", encoding="utf-8")
+            for module in (batched, batched_wosac):
+                with self.subTest(module=module.__name__):
+                    args = module.parse_args([str(checkpoint), "--dynamics", str(checkpoint), "classic"])
+                    self.assertEqual(args.entries, [(str(checkpoint), {})])
+                    self.assertEqual(args.dynamics, {str(checkpoint): "classic"})
+                    args = module.parse_args([str(batch)])
+                    self.assertEqual(args.entries, [(str(checkpoint), {"env.navigation": 1}), (RUN, {})])
+                    api = Mock()
+                    self.assertEqual(module.resolve_checkpoint(api, str(checkpoint), no_cached=True), checkpoint)
+                    relative = os.path.relpath(checkpoint)
+                    self.assertEqual(module.resolve_checkpoint(api, relative), Path(relative))
+                    api.artifact.assert_not_called()
+                    with patch.object(module, "download_checkpoint", return_value=checkpoint) as download:
+                        self.assertEqual(module.resolve_checkpoint(api, RUN, no_cached=True), checkpoint)
+                        download.assert_called_once_with(api, RUN, no_cached=True)
+                    with self.assertRaisesRegex(FileNotFoundError, "Local checkpoint"):
+                        module.resolve_checkpoint(api, str(checkpoint.parent / "missing.pt"))
+
+    def test_local_only_main_does_not_create_wandb_api(self):
+        with tempfile.TemporaryDirectory() as directory:
+            checkpoint = str(Path(directory) / "model.pt")
+            for module in (batched, batched_wosac):
+                with (
+                    self.subTest(module=module.__name__),
+                    patch.object(module, "load_config", return_value={}),
+                    patch.object(module.wandb, "Api") as api,
+                    patch.object(module, "evaluate_runs", return_value=[]) as evaluate,
+                ):
+                    module.main([checkpoint, "--output-csv", str(Path(directory) / "out.csv")])
+                    api.assert_not_called()
+                    self.assertIsNone(evaluate.call_args.args[0])
+                    module.main([checkpoint, RUN, "--output-csv", str(Path(directory) / "out.csv")])
+                    api.assert_called_once_with()
+                    self.assertIs(evaluate.call_args.args[0], api.return_value)
+
+    def test_local_checkpoints_reach_both_evaluators(self):
+        with tempfile.TemporaryDirectory() as directory:
+            checkpoint = Path(directory) / "model.pt"
+            base = {"env": {"dynamics_model": "classic", "navigation": 0}}
+            torch.save({"full_args": base}, checkpoint)
+            for module in (batched, batched_wosac):
+                with (
+                    self.subTest(module=module.__name__),
+                    patch.object(module, "download_checkpoint") as download,
+                    patch.object(module, "load_env"),
+                    patch.object(module, "load_policy"),
+                    patch.object(batched, "CheckpointEvaluator"),
+                    patch.object(batched, "run_mode", return_value=[]),
+                    patch("pufferlib.ocean.benchmark.evaluator.WOSACEvaluator") as wosac_evaluator,
+                ):
+                    wosac_evaluator.return_value.evaluate.return_value = pd.DataFrame()
+                    module.evaluate_runs(None, [(str(checkpoint), {})], base, {}, Path(directory))
+                    download.assert_not_called()
+                    self.assertEqual(module.load_policy.call_args.args[0]["load_model_path"], str(checkpoint))
 
 
 class TestAnalyzeBatched(unittest.TestCase):

@@ -1,13 +1,16 @@
-r"""Evaluate W&B model artifacts without checkpoint filename conventions.
+r"""Evaluate W&B model artifacts or local checkpoints.
 
 Usage:
     python scripts/analyze/analyze_batched.py scripts/analyze/batch_descriptions/goal_dropout.txt
     python scripts/analyze/analyze_batched.py ENTITY/PROJECT/RUN_ID [ENTITY/PROJECT/RUN_ID ...]
+    python scripts/analyze/analyze_batched.py /path/to/model.pt --dataset-root /path/to/dataset
     python scripts/analyze/analyze_batched.py ENTITY/PROJECT/RUN_ID \
         --dynamics ENTITY/PROJECT/RUN_ID delta_local --output-csv results/batched.csv
 
-The batch file contains one run per line, followed by optional config overrides,
+The batch file contains one W&B run path or local .pt checkpoint path per line,
+followed by optional config overrides,
 such as --env.goal-obs-dropout-prob=0.0. Blank lines and # comments are ignored.
+Relative checkpoint paths are resolved from the current working directory; quote paths with spaces.
 Overrides use config section and key names and take precedence over evaluation defaults.
 By default, batch results are saved to results/<batch-file-stem>.csv.
 Each run resolves to its model artifact at RUN_PATH:v0. Dynamics come from the
@@ -200,8 +203,10 @@ def delta_v_summary(group):
 
 
 def run_path(value):
+    if value.endswith(".pt"):
+        return value
     if len(value.split("/")) != 3 or not all(value.split("/")) or ":" in value:
-        raise argparse.ArgumentTypeError("Expected a W&B run path: ENTITY/PROJECT/RUN_ID")
+        raise argparse.ArgumentTypeError("Expected a local .pt checkpoint or W&B run path: ENTITY/PROJECT/RUN_ID")
     return value
 
 
@@ -247,14 +252,16 @@ def load_batch_descriptions(filename):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("runs", nargs="+", help="W&B run paths or a batch description .txt file")
+    parser.add_argument(
+        "runs", nargs="+", help="W&B run paths, local .pt checkpoints, or a batch description .txt file"
+    )
     parser.add_argument(
         "--dynamics",
         nargs=2,
         action="append",
         default=[],
         metavar=("RUN_PATH", "MODEL"),
-        help=f"Pair a run missing checkpoint dynamics with one of: {', '.join(DYNAMICS_MODELS)}; repeat as needed",
+        help=f"Pair a run or checkpoint missing dynamics with one of: {', '.join(DYNAMICS_MODELS)}; repeat as needed",
     )
     parser.add_argument("--output-csv", type=Path, help="Override the default results CSV path")
     parser.add_argument(
@@ -327,6 +334,15 @@ def download_checkpoint(api, path, no_cached=False):
     return find_checkpoint(directory, path)
 
 
+def resolve_checkpoint(api, path, no_cached=False):
+    if path.endswith(".pt"):
+        checkpoint = Path(path)
+        if not checkpoint.is_file():
+            raise FileNotFoundError(f"Local checkpoint not found or not a file: {checkpoint}")
+        return checkpoint
+    return download_checkpoint(api, path, no_cached=no_cached)
+
+
 def prepare_checkpoint_config(checkpoint_path, base_config, path, dynamics=None, overrides=None):
     config, stored = load_checkpoint_config(checkpoint_path, base_config)
     if overrides:
@@ -355,7 +371,7 @@ def evaluate_runs(api, entries, base_config, dynamics, dataset_root, no_cached=F
     all_rows = []
     for path, overrides in entries:
         print(f"\nEvaluating {path}")
-        checkpoint_path = download_checkpoint(api, path, no_cached=no_cached)
+        checkpoint_path = resolve_checkpoint(api, path, no_cached=no_cached)
         config = prepare_checkpoint_config(checkpoint_path, base_config, path, dynamics.get(path), overrides)
 
         policy_config = make_eval_config(
@@ -413,7 +429,8 @@ def main(argv=None):
     finally:
         sys.argv = original_argv
 
-    rows = evaluate_runs(wandb.Api(), args.entries, base_config, args.dynamics, args.dataset_root, no_cached=args.no_cached)
+    api = wandb.Api() if any(not path.endswith(".pt") for path, _ in args.entries) else None
+    rows = evaluate_runs(api, args.entries, base_config, args.dynamics, args.dataset_root, no_cached=args.no_cached)
     df = pd.DataFrame(rows)
     args.output_csv.parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(args.output_csv, index=False)
