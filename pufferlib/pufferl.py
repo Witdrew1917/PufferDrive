@@ -3,6 +3,7 @@
 # Distributed example: torchrun --standalone --nnodes=1 --nproc-per-node=6 -m pufferlib.pufferl train puffer_nmmo3
 
 import contextlib
+import math
 import warnings
 
 warnings.filterwarnings("error", category=RuntimeWarning)
@@ -73,6 +74,32 @@ def _adaptive_regularization_weights(logits, valid_pid_targets):
         (torch.ones_like(valid_pid_targets), valid_pid_targets, torch.ones_like(valid_pid_targets)), dim=-1
     )
     return logits.masked_fill(~available, float("-inf")).softmax(dim=-1)
+
+
+def _pid_action_logprob(targets, valid_targets, actions, num_bins, smearing):
+    """log q_pid(a|s) of the stored actions, summed over action heads."""
+    safe_targets = targets.masked_fill(~valid_targets[:, None], 0)
+    actions = actions.reshape(targets.shape[0], -1).long()
+    logq = torch.zeros(targets.shape[0], device=targets.device)
+    for h, n in enumerate(num_bins):
+        q = F.one_hot(safe_targets[:, h], num_classes=n).float()
+        q = pufferlib.pytorch.smear_categorical_targets(q, smearing)
+        logq += q.gather(1, actions[:, h : h + 1]).squeeze(1).clamp_min(1e-8).log()
+    return logq
+
+
+def _advantage_adaptive_regularization_weights(
+    adv, bc_logratio, pid_logratio, valid_pid_targets, prior_weights, temperature, ratio_clip
+):
+    """Per-sample (bc, pid) KL weights: sum(prior) * softmax_e(log prior_e + clip(rho_e) * A / tau).
+
+    rho_e = pi_e(a|s) / pi_old(a|s) for the stored action, so rho_e * A estimates the advantage of
+    following expert e in that state. As tau -> inf this recovers the fixed prior weights.
+    """
+    rho = torch.stack((bc_logratio, pid_logratio), dim=-1).clamp(max=math.log(ratio_clip)).exp()
+    scores = rho * adv.reshape(-1, 1) / temperature + prior_weights.clamp_min(1e-8).log()
+    available = torch.stack((torch.ones_like(valid_pid_targets), valid_pid_targets), dim=-1)
+    return scores.masked_fill(~available, float("-inf")).softmax(dim=-1) * prior_weights.sum()
 
 
 class PuffeRL:
@@ -273,6 +300,18 @@ class PuffeRL:
         joint = self.reg_mode == "kl_joint_anchor"
         self.kl_bc_weight = torch.tensor(float(full_args["env"].get("lambda_kl_bc_value", 1.0)) if joint else 1.0, dtype=torch.float, device=device)
         self.kl_pid_weight = torch.tensor(float(full_args["env"].get("lambda_kl_pid_value", 1.0)) if joint else 1.0, dtype=torch.float, device=device)
+        self.adv_adaptive_weight_reg = config.get("adv_adaptive_weight_reg", False)
+        self.adv_adaptive_temperature = float(config.get("adv_adaptive_temperature", 1.0))
+        self.adv_adaptive_ratio_clip = float(config.get("adv_adaptive_ratio_clip", 10.0))
+        if self.adv_adaptive_weight_reg:
+            if not joint:
+                raise pufferlib.APIUsageError("adv_adaptive_weight_reg requires reg_mode = kl_joint_anchor")
+            if self.adaptive_weight_reg:
+                raise pufferlib.APIUsageError("adv_adaptive_weight_reg and adaptive_weight_reg are mutually exclusive")
+            if self.adv_adaptive_temperature <= 0 or self.adv_adaptive_ratio_clip <= 0:
+                raise pufferlib.APIUsageError("adv_adaptive_temperature and adv_adaptive_ratio_clip must be > 0")
+            # Fixed lambdas act as priors; the per-sample weights overwrite kl_*_weight each minibatch
+            self.kl_prior_weights = torch.stack((self.kl_bc_weight, self.kl_pid_weight))
         raw_policy = getattr(self.uncompiled_policy, "module", self.uncompiled_policy)  # unwrap DDP
         self.hide_pid_targets = self.uses_pid_anchor and not getattr(raw_policy, "uses_pid_targets", False)
         self.resample_freq_epoch = self.vecenv.driver_env.resample_frequency / self.vecenv.driver_env.episode_length
@@ -599,6 +638,15 @@ class PuffeRL:
                 anchor_obs = mb_obs.reshape(-1, *self.vecenv.single_observation_space.shape)
                 targets = anchor_obs[:, self.pid_target_slice].long()
                 valid_targets = (targets >= 0).all(dim=-1) & mb_masks.reshape(-1).bool()
+                if self.adv_adaptive_weight_reg:
+                    with torch.no_grad():
+                        pid_logratio = _pid_action_logprob(
+                            targets,
+                            valid_targets,
+                            mb_actions,
+                            [head.shape[-1] for head in logits],
+                            self.pid_anchor_smearing,
+                        ) - mb_logprobs.reshape(-1)
 
             if self.adaptive_weight_reg:
                 assert isinstance(extra_values, torch.Tensor)
@@ -637,6 +685,26 @@ class PuffeRL:
                     # Classic: [logits_joint]. Delta_local: [logits_dx, logits_dy, logits_yaw].
                     anchor_logits_list = self.bc_anchor.get_action_dist_logits(bc_anchor_obs)
 
+                if self.adv_adaptive_weight_reg:
+                    with torch.no_grad():
+                        _, bc_logprob, _ = pufferlib.pytorch.sample_logits(
+                            [l.float() for l in anchor_logits_list], action=mb_actions
+                        )
+                        adv_weights = _advantage_adaptive_regularization_weights(
+                            adv,
+                            bc_logprob - mb_logprobs.reshape(-1),
+                            pid_logratio,
+                            valid_targets,
+                            self.kl_prior_weights,
+                            self.adv_adaptive_temperature,
+                            self.adv_adaptive_ratio_clip,
+                        )
+                        self.kl_bc_weight = adv_weights[:, 0]
+                        self.kl_pid_weight = adv_weights[:, 1]
+                        self.data["data/adv_weight_bc"] = _masked_mean(self.kl_bc_weight, mb_masks).item()
+                        self.data["data/adv_weight_pid"] = (
+                            (self.kl_pid_weight * valid_targets).sum() / valid_targets.sum().clamp_min(1)
+                        ).item()
                 # Compute per-sample KL summed across all independent action heads
                 num_heads = len(anchor_logits_list)
                 per_sample_kl = torch.zeros(anchor_obs.shape[0], device=device)
