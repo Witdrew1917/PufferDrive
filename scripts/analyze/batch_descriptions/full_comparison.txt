@@ -1,0 +1,20 @@
+# baseline
+laveno-chalmers-university-of-technology/pufferlib/1pzuoxo2
+# baseline kl
+laveno-chalmers-university-of-technology/pufferlib/9g3oaz4z
+# kl pid
+laveno-chalmers-university-of-technology/pufferlib/47dzkykp
+# kl joint fixed
+laveno-chalmers-university-of-technology/pufferlib/spzfflaq
+# jerk kl pid
+laveno-chalmers-university-of-technology/pufferlib/u3kqoynk --env.dynamics-model=jerk
+# jerk baseline
+laveno-chalmers-university-of-technology/pufferlib/fzw7g6or --env.dynamics-model=jerk
+# learnable adaptive joint
+laveno-chalmers-university-of-technology/pufferlib/njjaydif
+
+# only P controller
+laveno-chalmers-university-of-technology/pufferlib/1pzuoxo2 --env.sdc-controller=navi_pid --env.non-sdc-controller=navi_pid
+
+# only bc anchor
+models/anchors/bc_delta_local_12000maps_a10bsikp.pt --policy-name=BCPolicy --rnn-name=None
