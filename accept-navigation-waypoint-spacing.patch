@@ -1,0 +1,12 @@
+diff --git a/pufferlib/ocean/drive/drive.py b/pufferlib/ocean/drive/drive.py
+--- a/pufferlib/ocean/drive/drive.py
++++ b/pufferlib/ocean/drive/drive.py
+@@ -140,6 +140,8 @@ class Drive(pufferlib.PufferEnv):
+         append_goal_to_navi_lookahead=0,
+         waypoint_encoder_arch="mlp",
+         extra_value_components=0,
++        # Removed with the legacy .navi navigation; accepted and ignored so older checkpoint configs load.
++        navigation_waypoint_spacing=None,
+     ):
+         # env
+         self.extra_value_components = extra_value_components

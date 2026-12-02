@@ -15,7 +15,9 @@ Overrides use config section and key names and take precedence over evaluation d
 By default, batch results are saved to results/<batch-file-stem>_wosac.csv.
 Each run resolves to its model artifact at RUN_PATH:v0. Dynamics come from the
 checkpoint's full_args; --dynamics supplies them only when absent. In that case,
-full_args must explicitly set env.navigation to 0 or 1.
+env.navigation must be explicitly set to 0 or 1 in full_args or batch overrides.
+For checkpoints without full_args, specify env.dynamics-model and env.navigation
+in the batch overrides (or use --dynamics for the model).
 Verified local artifacts are reused unless --no-cached is supplied.
 """
 
@@ -279,8 +281,14 @@ def prepare_checkpoint_config(checkpoint_path, base_config, path, dynamics=None,
     config, stored = load_checkpoint_config(checkpoint_path, base_config)
     if overrides:
         apply_overrides(config, overrides, base_config)
-    checkpoint_env = config.get("env", {}) if stored else {}
+    checkpoint_env = config.get("env", {}) if stored else {
+        key.removeprefix("env."): value
+        for key, value in (overrides or {}).items()
+        if key in ("env.dynamics_model", "env.navigation")
+    }
     configured_dynamics = checkpoint_env.get("dynamics_model")
+    if not stored and checkpoint_env.get("navigation") not in (0, 1):
+        raise ValueError(f"{path}: checkpoint missing full_args; explicitly set --env.navigation=0 or 1 in the batch")
     if not configured_dynamics:
         navigation = checkpoint_env.get("navigation")
         if navigation not in (0, 1):

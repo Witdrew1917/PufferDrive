@@ -213,6 +213,9 @@ static float navi_pid_classic_steering(float curvature, float length) {
 
 static NaviPIDAction navi_pid_action(Drive *env, int agent_idx, bool refresh_navigation) {
     Entity *agent = &env->entities[agent_idx];
+    float *diag = agent->navi_pid_diag;
+    for (int i = 0; i < NAVI_PID_DIAGNOSTICS; i++)
+        diag[i] = NAN;
     if (agent->stopped) {
         if (env->action_type == 1)
             return (NaviPIDAction){.continuous = {0}};
@@ -256,9 +259,13 @@ static NaviPIDAction navi_pid_action(Drive *env, int agent_idx, bool refresh_nav
 
     PIDLead lead = navi_pid_find_lead(env, agent_idx, &route);
     float acceleration = env->navi_pid_speed_gain * (desired_speed - signed_speed);
+    diag[NAVI_PID_DIAG_SPEED_ERROR] = desired_speed - signed_speed;
+    diag[NAVI_PID_DIAG_DESIRED_SPEED] = desired_speed;
     if (lead.found) {
         float desired_gap = fmaxf(fmaxf(speed, lead.speed), 5.0f);
         float gap = lead.distance - 0.5f * (agent->length + lead.length);
+        diag[NAVI_PID_DIAG_GAP_ERROR] = gap - desired_gap;
+        diag[NAVI_PID_DIAG_LEAD_SPEED_GAP] = lead.speed - speed;
         float gap_acceleration =
             env->navi_pid_gap_position_gain * (gap - desired_gap) +
             env->navi_pid_gap_velocity_gain * (lead.speed - speed);
@@ -276,6 +283,8 @@ static NaviPIDAction navi_pid_action(Drive *env, int agent_idx, bool refresh_nav
         float route_heading = atan2f(dy, dx);
         float offset = -sinf(route_heading) * (route.x[0] - agent->x) + cosf(route_heading) * (route.y[0] - agent->y);
         float heading_error = normalize_heading(route_heading - agent->heading);
+        diag[NAVI_PID_DIAG_LATERAL_OFFSET] = offset;
+        diag[NAVI_PID_DIAG_HEADING_ERROR] = heading_error;
         float feedback = env->navi_pid_lateral_offset_gain * clip(offset, -5.0f, 5.0f) +
                          env->navi_pid_heading_gain * heading_error;
         float feedback_limit = PID_MAX_LATERAL_ACCELERATION / fmaxf(speed * speed, 4.0f);

@@ -28,6 +28,7 @@ static PyObject *vec_cosim_get_ego_state(PyObject *self, PyObject *args);
 static PyObject *vec_cosim_publish_observations(PyObject *self, PyObject *args);
 static PyObject *vec_cosim_snapshot(PyObject *self, PyObject *args);
 static PyObject *vec_cosim_restore(PyObject *self, PyObject *args);
+static PyObject *vec_get_navi_pid_diagnostics(PyObject *self, PyObject *args);
 #define MY_METHODS                                                                                                     \
     {"gui_take_map_request", py_gui_take_map_request, METH_NOARGS,                                                     \
      "Pop the interactive viewer's pending map change (-1 previous, +1 next, 0 none)"},                                \
@@ -46,8 +47,38 @@ static PyObject *vec_cosim_restore(PyObject *self, PyObject *args);
         {"vec_cosim_publish_observations", vec_cosim_publish_observations, METH_VARARGS,                               \
          "Recompute the SDC's collision state and the observations"},                                                  \
         {"vec_cosim_snapshot", vec_cosim_snapshot, METH_VARARGS, "Snapshot the agents, timestep and logs"},            \
-        {"vec_cosim_restore", vec_cosim_restore, METH_VARARGS, "Restore the last snapshot"}
+        {"vec_cosim_restore", vec_cosim_restore, METH_VARARGS, "Restore the last snapshot"},                          \
+        {"vec_get_navi_pid_diagnostics", vec_get_navi_pid_diagnostics, METH_VARARGS,                                   \
+         "vec_get_navi_pid_diagnostics(vec, out (num_agents, NAVI_PID_DIAGNOSTICS) float32): latest NaviPID errors"}
 #include "../env_binding.h"
+
+static PyObject *vec_get_navi_pid_diagnostics(PyObject *self, PyObject *args) {
+    PyObject *handle, *out_obj;
+    if (!PyArg_ParseTuple(args, "OO", &handle, &out_obj))
+        return NULL;
+    VecEnv *vec = unpack_vecenv(args);
+    if (!vec)
+        return NULL;
+    if (!PyArray_Check(out_obj) || PyArray_TYPE((PyArrayObject *)out_obj) != NPY_FLOAT32 ||
+        !PyArray_IS_C_CONTIGUOUS((PyArrayObject *)out_obj)) {
+        PyErr_SetString(PyExc_TypeError, "out must be a C-contiguous float32 NumPy array");
+        return NULL;
+    }
+    PyArrayObject *out = (PyArrayObject *)out_obj;
+    npy_intp total = 0;
+    for (int i = 0; i < vec->num_envs; i++)
+        total += vec->envs[i]->active_agent_count;
+    if (PyArray_SIZE(out) != total * NAVI_PID_DIAGNOSTICS) {
+        PyErr_SetString(PyExc_ValueError, "out must have num_agents * NAVI_PID_DIAGNOSTICS elements");
+        return NULL;
+    }
+    float *base = (float *)PyArray_DATA(out);
+    for (int i = 0; i < vec->num_envs; i++) {
+        c_get_navi_pid_diagnostics(vec->envs[i], base);
+        base += vec->envs[i]->active_agent_count * NAVI_PID_DIAGNOSTICS;
+    }
+    Py_RETURN_NONE;
+}
 
 static Drive *cosim_env(PyObject *args) {
     if (PyTuple_Size(args) < 1) {

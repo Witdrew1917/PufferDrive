@@ -16,6 +16,34 @@ RUN = "laveno-chalmers-university-of-technology/pufferlib/ssuuqvs3"
 
 
 class TestLocalCheckpoints(unittest.TestCase):
+    def test_batch_overrides_configure_checkpoints_without_full_args(self):
+        with tempfile.TemporaryDirectory() as directory:
+            checkpoint = Path(directory) / "model.pt"
+            torch.save({"model_state_dict": {}}, checkpoint)
+            base = {"env": {"dynamics_model": "classic", "navigation": 0}, "policy_name": "Drive"}
+            batch = Path(directory) / "batch.txt"
+            batch.write_text(
+                f"{checkpoint} --env.navigation=1 --env.dynamics-model=delta_local --policy-name=BCPolicy\n",
+                encoding="utf-8",
+            )
+            for module in (batched, batched_wosac):
+                with self.subTest(module=module.__name__):
+                    path, overrides = module.parse_args([str(batch)]).entries[0]
+                    config = module.prepare_checkpoint_config(checkpoint, base, path, overrides=overrides)
+                    self.assertEqual(config["env"], {"navigation": 1, "dynamics_model": "delta_local"})
+                    self.assertEqual(config["policy_name"], "BCPolicy")
+                    with self.assertRaisesRegex(ValueError, "explicitly set --env.navigation"):
+                        module.prepare_checkpoint_config(checkpoint, base, path, overrides={"env.dynamics_model": "jerk"})
+                    with self.assertRaisesRegex(ValueError, "supply --dynamics"):
+                        module.prepare_checkpoint_config(checkpoint, base, path, overrides={"env.navigation": 0})
+                    config = module.prepare_checkpoint_config(
+                        checkpoint, base, path, dynamics="jerk", overrides={"env.navigation": 0}
+                    )
+                    self.assertEqual(config["env"]["dynamics_model"], "jerk")
+                    with self.assertRaisesRegex(ValueError, "conflicts"):
+                        module.prepare_checkpoint_config(checkpoint, base, path, dynamics="jerk", overrides=overrides)
+            self.assertEqual(base["env"], {"dynamics_model": "classic", "navigation": 0})
+
     def test_local_and_wandb_inputs(self):
         with tempfile.TemporaryDirectory() as directory:
             checkpoint = Path(directory) / "model with spaces.pt"
@@ -199,7 +227,7 @@ class TestAnalyzeBatched(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "explicitly set env.navigation"):
                     batched.prepare_checkpoint_config(self.checkpoint, self.base, RUN, "classic")
         torch.save({}, self.checkpoint)
-        with self.assertRaisesRegex(ValueError, "explicitly set env.navigation"):
+        with self.assertRaisesRegex(ValueError, "explicitly set --env.navigation"):
             batched.prepare_checkpoint_config(self.checkpoint, self.base, RUN, "classic")
 
     def test_cli_pairs_dynamics_with_each_run(self):

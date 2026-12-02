@@ -278,6 +278,17 @@ struct Log {
     float navi_off_route_rate;
 };
 
+// Per-agent NaviPID tracking errors from the latest navi_pid_action call (NaN when not computed).
+enum {
+    NAVI_PID_DIAG_LATERAL_OFFSET, // signed distance to the route reference point (m), before clipping
+    NAVI_PID_DIAG_HEADING_ERROR,  // route heading - agent heading (rad)
+    NAVI_PID_DIAG_SPEED_ERROR,    // desired speed - signed speed (m/s)
+    NAVI_PID_DIAG_DESIRED_SPEED,  // desired speed (m/s)
+    NAVI_PID_DIAG_GAP_ERROR,      // bumper gap - desired gap to the lead (m), NaN without a lead
+    NAVI_PID_DIAG_LEAD_SPEED_GAP, // lead speed - ego speed (m/s), NaN without a lead
+    NAVI_PID_DIAGNOSTICS
+};
+
 typedef struct Entity Entity;
 struct Entity {
     int scenario_id;
@@ -349,6 +360,7 @@ struct Entity {
     float navi_pid_dx_residual;
     float navi_pid_steer_residual;
     float navi_pid_accel_residual;
+    float navi_pid_diag[NAVI_PID_DIAGNOSTICS];
 
     // Navigation (env->znavigation loaded)
     int navi_goal_idx;         // -1 when the agent has no navigation goal
@@ -994,6 +1006,8 @@ void set_start_position(Drive *env) {
         e->navi_pid_dx_residual = 0.0f;
         e->navi_pid_steer_residual = 0.0f;
         e->navi_pid_accel_residual = 0.0f;
+        for (int k = 0; k < NAVI_PID_DIAGNOSTICS; k++)
+            e->navi_pid_diag[k] = NAN;
         e->collision_delta_v = 0.0f;
         e->collision_delta_v_max = 0.0f;
         e->collision_delta_v_sum = 0.0f;
@@ -2466,6 +2480,12 @@ void c_get_global_agent_state(Drive *env, float *x_out, float *y_out, float *z_o
     }
 }
 
+void c_get_navi_pid_diagnostics(Drive *env, float *out) {
+    for (int i = 0; i < env->active_agent_count; i++)
+        memcpy(out + i * NAVI_PID_DIAGNOSTICS, env->entities[env->active_agent_indices[i]].navi_pid_diag,
+               NAVI_PID_DIAGNOSTICS * sizeof(float));
+}
+
 void c_get_global_ground_truth_trajectories(Drive *env, float *x_out, float *y_out, float *z_out, float *heading_out,
                                             int *valid_out, int *id_out, bool *is_vehicle_out,
                                             bool *is_track_to_predict_out, char *scenario_id_out) {
@@ -2926,6 +2946,8 @@ static void write_pid_anchor(Drive *env, int agent_idx, float *out) {
         !agent->valid || agent->x == INVALID_POSITION) {
         for (int i = 0; i < PID_ANCHOR_FEATURES; i++)
             out[i] = -1.0f;
+        for (int i = 0; i < NAVI_PID_DIAGNOSTICS; i++)
+            agent->navi_pid_diag[i] = NAN;
         return;
     }
 

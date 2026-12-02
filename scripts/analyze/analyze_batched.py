@@ -15,13 +15,22 @@ Overrides use config section and key names and take precedence over evaluation d
 By default, batch results are saved to results/<batch-file-stem>.csv.
 Each run resolves to its model artifact at RUN_PATH:v0. Dynamics come from the
 checkpoint's full_args; --dynamics supplies them only when absent. In that case,
-full_args must explicitly set env.navigation to 0 or 1.
+env.navigation must be explicitly set to 0 or 1 in full_args or batch overrides.
+For checkpoints without full_args, specify env.dynamics-model and env.navigation
+in the batch overrides (or use --dynamics for the model).
 Verified local artifacts are reused unless --no-cached is supplied.
+
+--log-steps [DIR] additionally stores un-aggregated per-step, per-agent diagnostics (NaviPID tracking errors,
+per-sample kl_pid / kl_bc and KL weights; see StepRecorder) as one compressed .npz of column arrays per run
+and mode, by default in results/<csv-stem>_steps/. Load one with pd.DataFrame(dict(np.load(path))).
+PID errors and kl_pid require a PID-anchored reg_mode; kl_bc requires a BC-anchored reg_mode.
 """
 
 import argparse
 import ast
 import copy
+import json
+import re
 import shlex
 import shutil
 import sys
@@ -33,7 +42,7 @@ import pandas as pd
 import torch
 
 import wandb
-from pufferlib.ocean.benchmark.evaluator_minimal import CheckpointEvaluator
+from pufferlib.ocean.benchmark.evaluator_minimal import CheckpointEvaluator, StepRecorder
 from pufferlib.pufferl import load_config, load_env, load_policy
 
 
@@ -156,22 +165,33 @@ def run_mode(
     controller_overrides=None,
     total_eval_agents=NUM_TOTAL_EVAL_AGENTS,
     overrides=None,
+    step_log_path=None,
+    bc_anchor=None,
+    step_log_metadata=None,
 ):
     config = make_eval_config(
         cpt_config, map_dir, control_mode, num_maps, controller_overrides=controller_overrides, overrides=overrides
     )
     env = load_env(ENV_NAME, config)
     rows = []
+    step_logs = []
+    recorder = StepRecorder(env.driver_env, config["train"], bc_anchor) if step_log_path is not None else None
     n_rounds = max(1, (total_eval_agents + NUM_AGENTS_PER_VECENV - 1) // NUM_AGENTS_PER_VECENV)
     try:
         for round_idx in range(n_rounds):
             if round_idx > 0:
                 env.driver_env.resample_maps()
-            rollout_stats = evaluator.rollout(env=env, policy=policy, deterministic=DETERMINISTIC)
+            rollout_stats = evaluator.rollout(env=env, policy=policy, deterministic=DETERMINISTIC, recorder=recorder)
             scene_offset = round_idx * env.driver_env.num_envs
             rows.extend(process_rollout_data(rollout_stats, checkpoint, mode_name, scene_offset))
+            if recorder is not None:
+                step_logs.append(recorder.finalize(scene_offset))
     finally:
         env.close()
+
+    if recorder is not None:
+        metadata = {**(step_log_metadata or {}), "mode": mode_name, "checkpoint": checkpoint}
+        save_step_log(step_log_path, step_logs, {**metadata, "weight_source": recorder.weight_source})
 
     if rows:
         mean_score = np.mean([r["score"] for r in rows])
@@ -184,6 +204,18 @@ def run_mode(
     else:
         print(f"  {mode_name}: no populated scenes")
     return rows
+
+
+def save_step_log(path, step_logs, metadata):
+    step_logs = [log for log in step_logs if log]
+    columns = {key: np.concatenate([log[key] for log in step_logs]) for key in step_logs[0]} if step_logs else {}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(path, **columns, metadata=np.array(json.dumps(metadata)))
+    print(f"  Step log saved to {path} ({len(columns.get('step', []))} rows)")
+
+
+def step_log_file(directory, path, mode):
+    return directory / f"{re.sub(r'[^A-Za-z0-9._-]+', '_', path).strip('_')}__{mode}.npz"
 
 
 def delta_v_summary(group):
@@ -268,6 +300,14 @@ def parse_args(argv=None):
         "--no-cached", action="store_true", help="Force a fresh download, bypassing local and W&B caches"
     )
     parser.add_argument("--dataset-root", type=Path, help="Dataset to use during eval")
+    parser.add_argument(
+        "--log-steps",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="DIR",
+        help="Store per-step, per-agent diagnostics as .npz files (default DIR: results/<csv-stem>_steps)",
+    )
 
     args = parser.parse_args(argv)
     if len(args.runs) == 1 and args.runs[0].endswith(".txt"):
@@ -287,6 +327,9 @@ def parse_args(argv=None):
         args.entries = [(path, {}) for path in args.runs]
         if args.output_csv is None:
             args.output_csv = Path(OUTPUT_CSV)
+    if args.log_steps is not None:
+        default_dir = args.output_csv.with_name(f"{args.output_csv.stem}_steps")
+        args.log_steps = Path(args.log_steps) if args.log_steps else default_dir
     dynamics = {}
     for path, model in args.dynamics:
         if path not in args.runs:
@@ -347,8 +390,14 @@ def prepare_checkpoint_config(checkpoint_path, base_config, path, dynamics=None,
     config, stored = load_checkpoint_config(checkpoint_path, base_config)
     if overrides:
         apply_overrides(config, overrides, base_config)
-    checkpoint_env = config.get("env", {}) if stored else {}
+    checkpoint_env = config.get("env", {}) if stored else {
+        key.removeprefix("env."): value
+        for key, value in (overrides or {}).items()
+        if key in ("env.dynamics_model", "env.navigation")
+    }
     configured_dynamics = checkpoint_env.get("dynamics_model")
+    if not stored and checkpoint_env.get("navigation") not in (0, 1):
+        raise ValueError(f"{path}: checkpoint missing full_args; explicitly set --env.navigation=0 or 1 in the batch")
     if not configured_dynamics:
         navigation = checkpoint_env.get("navigation")
         if navigation not in (0, 1):
@@ -367,7 +416,7 @@ def prepare_checkpoint_config(checkpoint_path, base_config, path, dynamics=None,
     return config
 
 
-def evaluate_runs(api, entries, base_config, dynamics, dataset_root, no_cached=False):
+def evaluate_runs(api, entries, base_config, dynamics, dataset_root, no_cached=False, step_log_dir=None):
     all_rows = []
     for path, overrides in entries:
         print(f"\nEvaluating {path}")
@@ -378,9 +427,14 @@ def evaluate_runs(api, entries, base_config, dynamics, dataset_root, no_cached=F
             config, f"{dataset_root}/{TRAIN_MAP_DIR}", control_mode="control_vehicles", num_maps=50_000, overrides=overrides
         )
         env = load_env(ENV_NAME, policy_config)
+        bc_anchor = None
         try:
             policy = load_policy(config, env, ENV_NAME)
             policy.eval()
+            if step_log_dir is not None:
+                bc_anchor, _ = env.driver_env._init_regularization_strategy(device=config["train"]["device"])
+                if bc_anchor is not None:
+                    bc_anchor.eval()
         finally:
             env.close()
 
@@ -411,6 +465,9 @@ def evaluate_runs(api, entries, base_config, dynamics, dataset_root, no_cached=F
                 controller_overrides=controllers,
                 total_eval_agents=total_agents,
                 overrides=overrides,
+                step_log_path=None if step_log_dir is None else step_log_file(step_log_dir, path, name),
+                bc_anchor=bc_anchor,
+                step_log_metadata={"run_path": path, "dynamics": config["env"]["dynamics_model"]},
             )
             for row in rows:
                 row["run_path"] = path
@@ -430,7 +487,15 @@ def main(argv=None):
         sys.argv = original_argv
 
     api = wandb.Api() if any(not path.endswith(".pt") for path, _ in args.entries) else None
-    rows = evaluate_runs(api, args.entries, base_config, args.dynamics, args.dataset_root, no_cached=args.no_cached)
+    rows = evaluate_runs(
+        api,
+        args.entries,
+        base_config,
+        args.dynamics,
+        args.dataset_root,
+        no_cached=args.no_cached,
+        step_log_dir=args.log_steps,
+    )
     df = pd.DataFrame(rows)
     args.output_csv.parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(args.output_csv, index=False)

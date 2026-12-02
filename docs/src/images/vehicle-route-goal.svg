@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="800" viewBox="0 0 800 800" role="img" aria-labelledby="title description">
+  <title id="title">Vehicle route through an intersection</title>
+  <desc id="description">A square, white-background intersection projected with a level camera at 60-degree elevation and a 45-degree vertical field of view. The intersection is oriented with the vehicle on the upper branch and the goal on the lower-right branch, like the reference image, without rolling the camera. A pale green box-shaped vehicle with teal edges follows a light cyan route through teal waypoints. Road edges and dashed lane dividers are shown, without lines through the middle of individual lanes.</desc>
+
+  <rect width="800" height="800" fill="#FFFFFF"/>
+
+  <g id="road" fill="none" stroke="#67AB9F" stroke-linecap="round">
+    <path id="road-edges" stroke-width="2" opacity="0.4"
+          d="M597.01 202.23 L497.20 362.57 C490.01 374.12 493.41 383.34 507.57 390.16 L726.82 495.75
+             M675.90 609.99 L446.61 490.78 C431.86 483.11 420.42 485.91 412.10 499.27 L264.82 735.88
+             M141.97 659.02 L298.25 439.18 C307.11 426.71 304.69 416.99 291.15 409.95 L130.92 326.66
+             M202.93 243.46 L357.95 318.11 C371.02 324.40 381.48 322.09 389.18 311.26 L496.45 160.36"/>
+    <path id="road-dividers" stroke-width="2" stroke-dasharray="12 10" opacity="0.65"
+          d="M546 181 L438.61 342.08
+             M358.51 462.23 L202.20 696.70
+             M702.16 551.08 L470.75 435.37
+             M332.12 366.06 L167.89 283.95"/>
+  </g>
+
+  <path id="assigned-route" d="M479.37 231.11 L388.55 362.98 C372.51 386.26 383.77 424.35 411.98 438.73 L599.78 534.46"
+        fill="none" stroke="#B0E3E6" stroke-width="9" stroke-linecap="round"/>
+
+  <g id="waypoints" fill="#67AB9F">
+    <circle cx="441.28" cy="286.42" r="4.5"/>
+    <circle cx="411.77" cy="329.27" r="4.6"/>
+    <circle cx="388.55" cy="362.98" r="4.7"/>
+    <circle cx="383.57" cy="403.81" r="4.8"/>
+    <circle cx="411.98" cy="438.73" r="4.9"/>
+    <circle cx="469.88" cy="468.24" r="5"/>
+    <circle cx="529.80" cy="498.79" r="5.1"/>
+  </g>
+
+  <g id="goal" stroke="#67AB9F">
+    <path d="M587.93 557.88 L581.51 553.53 L576.39 547.91 L572.89 541.40
+             L571.26 534.46 L571.58 527.58 L573.80 521.22 L577.76 515.79
+             L583.18 511.64 L589.70 509.05 L596.88 508.17 L604.25 509.05
+             L611.34 511.64 L617.68 515.79 L622.84 521.22 L626.47 527.58
+             L628.31 534.46 L628.21 541.40 L626.15 547.91 L622.27 553.53
+             L616.82 557.88 L610.16 560.61 L602.78 561.55 L595.19 560.61 Z"
+             fill="#FFFFFF" fill-opacity="0.75" stroke-width="2"/>
+    <circle cx="599.78" cy="534.46" r="7" fill="#67AB9F" stroke="none"/>
+  </g>
+
+  <g id="vehicle" fill="#D5E8D4" stroke="#67AB9F" stroke-width="2.5" stroke-linejoin="round">
+    <path id="vehicle-side" d="M511.64 214.06 L478.60 263.02 L480.72 244.23 L514.57 194.60 Z"/>
+    <path id="vehicle-front" d="M478.60 263.02 L446.35 248.56 L447.59 229.56 L480.72 244.23 Z"/>
+    <path id="vehicle-top" d="M514.57 194.60 L480.72 244.23 L447.59 229.56 L482.19 180.87 Z"/>
+    <path d="M488.33 201.61 L474.64 221.28 M488.36 217.55 L474.64 221.28 L471.31 210.15"
+          fill="none" stroke-width="2" stroke-linecap="round"/>
+  </g>
+</svg>

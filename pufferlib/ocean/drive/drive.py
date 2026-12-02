@@ -60,6 +60,17 @@ class RegMode(IntEnum):
     KL_JOINT_ANCHOR = 4
 
 
+# Column order of Drive.get_navi_pid_diagnostics (mirrors the NAVI_PID_DIAG_* enum in drive.h)
+NAVI_PID_DIAGNOSTIC_NAMES = (
+    "pid_lateral_offset",
+    "pid_heading_error",
+    "pid_speed_error",
+    "pid_desired_speed",
+    "pid_gap_error",
+    "pid_lead_speed_gap",
+)
+
+
 DYNAMICS_MODEL_MAP = {"classic": 0, "jerk": 1, "delta_local": 2}
 CONTROLLER_MAP = {
     "static": 0,
@@ -140,6 +151,8 @@ class Drive(pufferlib.PufferEnv):
         append_goal_to_navi_lookahead=0,
         waypoint_encoder_arch="mlp",
         extra_value_components=0,
+        # Removed with the legacy .navi navigation; accepted and ignored so older checkpoint configs load.
+        navigation_waypoint_spacing=None,
     ):
         # env
         self.extra_value_components = extra_value_components
@@ -678,6 +691,17 @@ class Drive(pufferlib.PufferEnv):
         )
 
         return states
+
+    def get_navi_pid_diagnostics(self):
+        """NaviPID tracking errors from the latest PID evaluation of every active agent.
+
+        Returns a (num_agents, len(NAVI_PID_DIAGNOSTIC_NAMES)) float32 array, NaN where the PID was not
+        evaluated (e.g. no PID anchor recorded, or the agent is removed/stopped/invalid) or the error is
+        undefined (no route, no lead vehicle). Aligned with the current observations.
+        """
+        out = np.empty((self.num_agents, binding.NAVI_PID_DIAGNOSTICS), dtype=np.float32)
+        binding.vec_get_navi_pid_diagnostics(self.c_envs, out)
+        return out
 
     def get_ground_truth_trajectories(self):
         """Get ground truth trajectories for all active agents.
