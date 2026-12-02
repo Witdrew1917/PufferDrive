@@ -733,7 +733,7 @@ class PuffeRL:
                 )
 
                 with torch.no_grad():
-                    self.data["data/anchor_entropy"] = anchor_entropy_accum / num_heads
+                    self.data["data/bc_anchor_entropy"] = anchor_entropy_accum / num_heads
 
             if self.reg_mode == "log_prob_direct":
                 discrete_human_actions, continuous_human_actions, human_observations = (
@@ -778,11 +778,14 @@ class PuffeRL:
             if self.uses_pid_anchor:
                 safe_targets = targets.masked_fill(~valid_targets[:, None], 0)  # -1 is not a valid index for one_hot
                 per_sample_kl = torch.zeros(targets.shape[0], device=targets.device)
+                per_sample_entropy = torch.zeros_like(per_sample_kl)
                 for h, head in enumerate(logits):
                     log_p = torch.log_softmax(head.reshape(-1, head.shape[-1]).float(), dim=-1)  # [B, n_bins_h]
                     q = F.one_hot(safe_targets[:, h], num_classes=head.shape[-1]).float()      # [B, n_bins_h]
                     q = pufferlib.pytorch.smear_categorical_targets(q, self.pid_anchor_smearing)
-                    per_sample_kl += (torch.special.xlogy(q, q) - q * log_p).sum(-1)  # KL(q || p)
+                    q_log_q = torch.special.xlogy(q, q)
+                    per_sample_entropy -= q_log_q.sum(-1)
+                    per_sample_kl += (q_log_q - q * log_p).sum(-1)  # KL(q || p)
 
                 per_sample_kl = per_sample_kl.masked_fill(~valid_targets, 0)
                 target_count = valid_targets.sum().clamp_min(1)
@@ -792,9 +795,12 @@ class PuffeRL:
                 unweighted_reg_loss = unweighted_reg_loss + pid_kl
                 self.data["data/pid_kl"] = pid_kl.item()
                 reg_loss += (self.kl_pid_weight.flatten() * per_sample_kl * self.sampled_lambdas.squeeze(-1)).sum() / target_count
-                if not self.uses_bc_anchor:
-                    self.data["data/anchor_entropy"] = 0.0
-
+                if valid_targets.any():
+                    self.data["data/pid_anchor_entropy"] = (
+                        per_sample_entropy[valid_targets].sum() / target_count / len(logits)
+                    ).item()
+                else:
+                    self.data.pop("data/pid_anchor_entropy", None)
 
             # Compute total loss
             loss = pg_loss + config["vf_coef"] * v_loss - config["ent_coef"] * entropy_loss + reg_loss
@@ -921,7 +927,7 @@ class PuffeRL:
             **{f"performance/{k}": v["elapsed"] for k, v in self.profile},
             "data/anchor_entropy": self.data.get("data/anchor_entropy", 0),
         }
-        for k in ("data/bc_kl", "data/pid_kl"):
+        for k in ("data/bc_kl", "data/pid_kl", "data/bc_anchor_entropy", "data/pid_anchor_entropy"):
             if k in self.data:
                 logs[k] = self.data[k]
 
