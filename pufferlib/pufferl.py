@@ -257,6 +257,7 @@ class PuffeRL:
         # Learning rate scheduler
         epochs = config["total_timesteps"] // config["batch_size"]
         self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
+
         self.total_epochs = epochs
 
         self.ent_coef_initial = config["ent_coef"]
@@ -321,6 +322,18 @@ class PuffeRL:
         self.reward_veh_obs_idx = self.vecenv.driver_env.reward_veh_obs_idx
         self.reward_offroad_obs_idx = self.vecenv.driver_env.reward_offroad_obs_idx
         self.reward_goal_obs_idx = self.vecenv.driver_env.reward_goal_obs_idx
+        self.lambda_weight = 1.0
+
+        if config["anneal_lambda"]:
+
+            def cosine_annealing(epoch):
+                progress = min(epoch/ epochs, 1.0)
+                weight = 0.5 * (
+                    1 + math.cos(math.pi * progress)
+                )
+                return weight
+
+            self.lambda_scheduler = cosine_annealing
 
         # Dashboard
         self.model_size = sum(p.numel() for p in policy.parameters() if p.requires_grad)
@@ -634,6 +647,10 @@ class PuffeRL:
                 approx_kl = (((ratio - 1) - logratio) * mb_masks).sum() / valid_count
                 clipfrac = (((ratio - 1.0).abs() > config["clip_coef"]) * mb_masks).sum() / valid_count
 
+            # default logging
+            self.data["data/lambda_bc"] = self.kl_bc_weight.mean().item()
+            self.data["data/lambda_pid"] = self.kl_pid_weight.mean().item()
+
             if self.uses_pid_anchor:
                 anchor_obs = mb_obs.reshape(-1, *self.vecenv.single_observation_space.shape)
                 targets = anchor_obs[:, self.pid_target_slice].long()
@@ -662,6 +679,10 @@ class PuffeRL:
                 kl_adaptive_reg_stabilization_weight = extra_values[...,2]
                 reg_loss += _masked_mean(
                     kl_adaptive_reg_stabilization_weight * self.adaptive_reg_stabilization_constant, mb_masks
+                )
+                self.data["data/lambda_bc"] = _masked_mean(self.kl_bc_weight, mb_masks).item()
+                self.data["data/lambda_pid"] = (
+                    (self.kl_pid_weight * valid_pid_targets).sum() / valid_pid_targets.sum().clamp_min(1)
                 )
 
             # Regularization
@@ -701,8 +722,8 @@ class PuffeRL:
                         )
                         self.kl_bc_weight = adv_weights[:, 0]
                         self.kl_pid_weight = adv_weights[:, 1]
-                        self.data["data/adv_weight_bc"] = _masked_mean(self.kl_bc_weight, mb_masks).item()
-                        self.data["data/adv_weight_pid"] = (
+                        self.data["data/lambda_bc"] = _masked_mean(self.kl_bc_weight, mb_masks).item()
+                        self.data["data/lambda_pid"] = (
                             (self.kl_pid_weight * valid_targets).sum() / valid_targets.sum().clamp_min(1)
                         ).item()
                 # Compute per-sample KL summed across all independent action heads
@@ -729,7 +750,7 @@ class PuffeRL:
 
                 # Weight by lambda to get batch average
                 reg_loss += _masked_mean(
-                    self.kl_bc_weight.flatten() * per_sample_kl * self.sampled_lambdas.squeeze(-1), mb_masks
+                    self.kl_bc_weight.flatten() * per_sample_kl * self.lambda_weight * self.sampled_lambdas.squeeze(-1), mb_masks
                 )
 
                 with torch.no_grad():
@@ -794,7 +815,7 @@ class PuffeRL:
                 pid_kl = per_sample_kl.sum() / target_count
                 unweighted_reg_loss = unweighted_reg_loss + pid_kl
                 self.data["data/pid_kl"] = pid_kl.item()
-                reg_loss += (self.kl_pid_weight.flatten() * per_sample_kl * self.sampled_lambdas.squeeze(-1)).sum() / target_count
+                reg_loss += (self.kl_pid_weight.flatten() * per_sample_kl * self.lambda_weight * self.sampled_lambdas.squeeze(-1)).sum() / target_count
                 if valid_targets.any():
                     self.data["data/pid_anchor_entropy"] = (
                         per_sample_entropy[valid_targets].sum() / target_count / len(logits)
@@ -829,10 +850,14 @@ class PuffeRL:
                 self.optimizer.step()
                 self.optimizer.zero_grad()
 
+
         # Reprioritize experience
         profile("train_misc", epoch)
         if config["anneal_lr"]:
             self.scheduler.step()
+
+        if config["anneal_lambda"]:
+            self.lambda_weight = self.lambda_scheduler(epoch)
 
         y_pred = self.values.flatten()
         y_true = advantages.flatten() + self.values.flatten()
@@ -927,7 +952,7 @@ class PuffeRL:
             **{f"performance/{k}": v["elapsed"] for k, v in self.profile},
             "data/anchor_entropy": self.data.get("data/anchor_entropy", 0),
         }
-        for k in ("data/bc_kl", "data/pid_kl", "data/bc_anchor_entropy", "data/pid_anchor_entropy"):
+        for k in ("data/bc_kl", "data/pid_kl", "data/bc_anchor_entropy", "data/pid_anchor_entropy", "data/lambda_bc", "data/lambda_pid"):
             if k in self.data:
                 logs[k] = self.data[k]
 
@@ -936,8 +961,8 @@ class PuffeRL:
             self.eval_stats = {}
 
         if hasattr(self, "sampled_lambdas"):
-            logs["data/lambda_mean"] = float(self.sampled_lambdas.mean())
-            logs["data/lambda_std"] = float(self.sampled_lambdas.std())
+            logs["data/lambda_mean"] = self.lambda_weight * float(self.sampled_lambdas.mean())
+            logs["data/lambda_std"] = self.lambda_weight * float(self.sampled_lambdas.std())
 
         if isinstance(self.logger, WandbLogger):
             import wandb
