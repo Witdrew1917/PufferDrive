@@ -837,6 +837,17 @@ class Drive(pufferlib.PufferEnv):
         self.expert_actions_discrete = torch.Tensor(expert_actions_discrete[~invalid_action_mask])
         self.expert_observations_full = torch.Tensor(expert_observations_full[~invalid_action_mask])
 
+        # Provenance of each kept sample: (scenario_id, agent_id, t). Used to join external labels
+        # (e.g. SMART teacher distributions) onto the expert data.
+        t_idx, slot_idx = np.nonzero(~invalid_action_mask)
+        env_idx = np.searchsorted(np.asarray(self.agent_offsets), slot_idx, side="right") - 1
+        agent_ids = self.get_global_agent_state()["id"]
+        self.expert_sample_index = {
+            "t": t_idx,
+            "scenario_id": np.asarray(self.scenario_ids)[env_idx],
+            "agent_id": agent_ids[slot_idx],
+        }
+
         # Count unique number of (observation, action) pairs. This gives
         # an idea of the diversity and coverage of the human demonstrations.
         obs_np = self.expert_observations_full.numpy()

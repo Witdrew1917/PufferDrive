@@ -310,3 +310,22 @@ class Drive(nn.Module):
         value = self.value_fn(flat_hidden)
 
         return action, value
+
+class SMART(nn.Module):
+    """SMART (CAT-K) next-token model. See pufferlib.ocean.smart.distill.load_smart_teacher."""
+
+    def __init__(self, model_config) -> None:
+        super().__init__()
+        # Imported lazily: SMART needs torch_geometric, which the other policies do not.
+        from pufferlib.ocean.smart.modules.smart_decoder import SMARTDecoder
+        from pufferlib.ocean.smart.tokens.token_processor import TokenProcessor
+
+        self.token_processor = TokenProcessor(**model_config.token_processor)
+
+        self.encoder = SMARTDecoder(**model_config.decoder, n_token_agent=self.token_processor.n_token_agent)
+
+    def forward(self, data):
+        tokenized_map, tokenized_agent = self.token_processor(data)
+        pred = self.encoder(tokenized_map, tokenized_agent)
+
+        return pred

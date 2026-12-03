@@ -6,6 +6,10 @@ Usage:
     python examples/train_bc_policy.py train --dynamics classic     # single run, classic dynamics
     python examples/train_bc_policy.py train --map-dir path/to/maps --num-maps 25000
     python examples/train_bc_policy.py --dynamics classic
+
+    # Distil SMART: soft labels from scripts/build_smart_labels.py (delta_local only)
+    python examples/train_bc_policy.py train --teacher-labels resources/drive/smart_labels/training \
+        --teacher-val-labels resources/drive/smart_labels/validation --alpha 0.1 --tau 1.0
 """
 
 import argparse
@@ -292,7 +296,7 @@ def build_env_args(dynamics_model, num_maps):
 _cumulative_unique_hashes: set = set()
 
 
-def load_data(driver_env):
+def load_data(driver_env, distiller=None):
     driver_env.resample_maps()
     total_samples, unique_samples = driver_env._prepare_human_data()
 
@@ -311,6 +315,12 @@ def load_data(driver_env):
             "data/cumulative_unique_samples": len(_cumulative_unique_hashes),
         }
     )
+    if distiller is not None:
+        dataset, coverage = distiller.build_dataset(driver_env)
+        print(f"Teacher label coverage: {coverage:.3f}")
+        wandb.log({"data/teacher_coverage": coverage})
+        return dataset
+
     obs = driver_env.expert_observations_full.float()
     actions = driver_env.expert_actions_discrete.long()
 
@@ -348,9 +358,9 @@ def compute_accuracy(policy, batch_obs, batch_actions):
 
 
 def save_action_distribution_plot(policy, dataset, dynamics_model, num_maps, run_id, device):
-    for batch_obs, batch_actions in DataLoader(dataset, batch_size=len(dataset)):
-        all_obs = batch_obs
-        all_actions = batch_actions.numpy()
+    for batch in DataLoader(dataset, batch_size=len(dataset)):
+        all_obs = batch[0]
+        all_actions = batch[1].numpy()
 
     EXPERT_COLOR = "tab:green"
     LEARNED_COLOR = "tab:blue"
@@ -486,18 +496,22 @@ def save_action_distribution_plot(policy, dataset, dynamics_model, num_maps, run
     plt.close(fig)
 
 
-def evaluate(policy, dataloader, device, bin_tolerance=5):
+def evaluate(policy, dataloader, device, bin_tolerance=5, distiller=None):
     policy.eval()
     losses, accuracies = [], []
     entropy_accum = {}
     head_metrics_accum = {}
 
     with torch.no_grad():
-        for batch_obs, batch_actions in dataloader:
-            batch_obs = batch_obs.to(device)
-            batch_actions = batch_actions.to(device)
+        for batch in dataloader:
+            batch_obs, batch_actions, *teacher = (x.to(device) for x in batch)
 
-            loss = -policy._log_prob(batch_obs, batch_actions.float())
+            if distiller is not None:
+                loss = distiller.loss(policy, batch_obs, batch_actions, *teacher)
+                for k, v in distiller.metrics(policy, batch_obs, batch_actions, *teacher).items():
+                    head_metrics_accum.setdefault(k, []).append(v)
+            else:
+                loss = -policy._log_prob(batch_obs, batch_actions.float())
             accuracy = compute_accuracy(policy, batch_obs, batch_actions)
             entropy = policy._entropy(batch_obs)
             head_metrics = compute_head_metrics(policy, batch_obs, batch_actions, bin_tolerance)
@@ -641,13 +655,36 @@ def record_rollout_video(policy, dynamics_model, device, video_dir="bc_eval_vide
 # ---------------------------------------------------------------------------
 # Core training loop (called by both single-run and sweep agent)
 # ---------------------------------------------------------------------------
-def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = None):
+def train(
+    dynamics_model: str,
+    map_dir: str = None,
+    num_maps_override: int = None,
+    teacher_labels: str = None,
+    teacher_val_labels: str = None,
+    alpha: float = 0.0,
+    tau: float = 1.0,
+    topk: int = 64,
+    t_min: int = None,
+):
     output_sizes = get_output_sizes(dynamics_model)
+    if teacher_labels is not None and dynamics_model != "delta_local":
+        raise ValueError("SMART distillation is only supported for delta_local dynamics")
+
+    teacher_config = {}
+    if teacher_labels is not None:
+        teacher_config = {
+            "teacher_labels": teacher_labels,
+            "teacher_val_labels": teacher_val_labels,
+            "teacher_alpha": alpha,
+            "teacher_tau": tau,
+            "teacher_topk": topk,
+            "teacher_t_min": t_min,
+        }
 
     run = wandb.init(
         project="delta_bc_corl_26",
-        tags=["bc_policy", dynamics_model],
-        config={**TRAIN_DEFAULTS, "dynamics_model": dynamics_model, "output_sizes": output_sizes},
+        tags=["bc_policy", dynamics_model] + (["smart_distill"] if teacher_labels else []),
+        config={**TRAIN_DEFAULTS, "dynamics_model": dynamics_model, "output_sizes": output_sizes, **teacher_config},
     )
 
     # Apply CLI overrides to wandb config
@@ -712,14 +749,22 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
 
     optimizer = Adam(policy.parameters(), lr=lr)
 
+    distiller = val_distiller = None
+    if teacher_labels is not None:
+        from pufferlib.ocean.smart.distill import DEFAULT_T_MIN, Distiller
+
+        kw = dict(alpha=alpha, tau=tau, topk=topk, t_min=DEFAULT_T_MIN if t_min is None else t_min)
+        distiller = Distiller(teacher_labels, **kw).to(device)
+        val_distiller = Distiller(teacher_val_labels or teacher_labels, **kw).to(device)
+
     # Train data
-    dataset = load_data(driver_env)
+    dataset = load_data(driver_env, distiller)
     minibatches = len(dataset) // batch_size
     dataloader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
     data_iter = iter(dataloader)
 
     # Validation data
-    val_dataset = load_data(val_driver_env)
+    val_dataset = load_data(val_driver_env, val_distiller)
     val_dataloader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
 
     best_avg_loss = float("inf")
@@ -738,7 +783,7 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
 
     for epoch in range(epochs):
         if epoch > 0 and epoch % resample_every == 0:
-            dataset = load_data(driver_env)
+            dataset = load_data(driver_env, distiller)
             dataloader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
             data_iter = iter(dataloader)
 
@@ -746,15 +791,17 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
         epoch_accuracies = []
         for _ in range(minibatches):
             try:
-                batch_obs, batch_actions = next(data_iter)
+                batch = next(data_iter)
             except StopIteration:
                 data_iter = iter(dataloader)
-                batch_obs, batch_actions = next(data_iter)
+                batch = next(data_iter)
 
-            batch_obs = batch_obs.to(device)
-            batch_actions = batch_actions.to(device)
+            batch_obs, batch_actions, *teacher = (x.to(device) for x in batch)
 
-            loss = -policy._log_prob(batch_obs, batch_actions.float())
+            if distiller is not None:
+                loss = distiller.loss(policy, batch_obs, batch_actions, *teacher)
+            else:
+                loss = -policy._log_prob(batch_obs, batch_actions.float())
             entropy = policy._entropy(batch_obs)
 
             optimizer.zero_grad()
@@ -797,7 +844,7 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
         # Validation + patience-based early stopping
         # ------------------------------------------------------------------
         if epoch % eval_frequency == 0 or stop_training:
-            val_metrics = evaluate(policy, val_dataloader, device)
+            val_metrics = evaluate(policy, val_dataloader, device, distiller=val_distiller)
             last_val_loss = val_metrics["loss"]
             last_val_accuracy = val_metrics["accuracy"]
 
@@ -850,7 +897,7 @@ def train(dynamics_model: str, map_dir: str = None, num_maps_override: int = Non
             break
 
     # Final validation pass so saved metrics always reflect the last weights
-    final_val_metrics = evaluate(policy, val_dataloader, device)
+    final_val_metrics = evaluate(policy, val_dataloader, device, distiller=val_distiller)
     last_val_loss = final_val_metrics["loss"]
     last_val_accuracy = final_val_metrics["accuracy"]
 
@@ -914,6 +961,12 @@ def parse_args():
             p.add_argument("--map-dir", type=str, default=None, help="Override map_dir")
             p.add_argument("--num-maps", type=int, default=None, help="Override num_maps")
             p.add_argument("--val-patience", type=int, default=None, help="Override val_patience")
+            p.add_argument("--teacher-labels", type=str, default=None, help="SMART label cache (train maps)")
+            p.add_argument("--teacher-val-labels", type=str, default=None, help="SMART label cache (val maps)")
+            p.add_argument("--alpha", type=float, default=0.0, help="Weight of hard expert labels in [0, 1]")
+            p.add_argument("--tau", type=float, default=1.0, help="Teacher softmax temperature")
+            p.add_argument("--topk", type=int, default=64, help="Teacher tokens kept per step")
+            p.add_argument("--t-min", type=int, default=None, help="First step using teacher labels")
         if name == "multi":
             p.add_argument("--map-dir", type=str, default=None, help="Override map_dir for all runs")
 
@@ -931,6 +984,12 @@ if __name__ == "__main__":
             dynamics_model=args.dynamics,
             map_dir=args.map_dir,
             num_maps_override=args.num_maps,
+            teacher_labels=args.teacher_labels,
+            teacher_val_labels=args.teacher_val_labels,
+            alpha=args.alpha,
+            tau=args.tau,
+            topk=args.topk,
+            t_min=args.t_min,
         )
 
     elif args.mode == "multi":
