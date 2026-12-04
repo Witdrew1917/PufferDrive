@@ -33,7 +33,9 @@ class TestLocalCheckpoints(unittest.TestCase):
                     self.assertEqual(config["env"], {"navigation": 1, "dynamics_model": "delta_local"})
                     self.assertEqual(config["policy_name"], "BCPolicy")
                     with self.assertRaisesRegex(ValueError, "explicitly set --env.navigation"):
-                        module.prepare_checkpoint_config(checkpoint, base, path, overrides={"env.dynamics_model": "jerk"})
+                        module.prepare_checkpoint_config(
+                            checkpoint, base, path, overrides={"env.dynamics_model": "jerk"}
+                        )
                     with self.assertRaisesRegex(ValueError, "supply --dynamics"):
                         module.prepare_checkpoint_config(checkpoint, base, path, overrides={"env.navigation": 0})
                     config = module.prepare_checkpoint_config(
@@ -401,11 +403,33 @@ class TestAnalyzeBatched(unittest.TestCase):
         for call in download_checkpoint.call_args_list:
             self.assertTrue(call.kwargs["no_cached"])
         self.assertEqual({row["run_path"] for row in rows}, set(paths))
+        self.assertEqual([row["entry_id"] for row in rows], [1] * 4 + [2] * 4)
         self.assertEqual({row["mode"] for row in rows}, {"sp_train", "sp_val", "hr_val", "hr_interactive"})
         interactive_call = run_mode.call_args
         self.assertIsNone(interactive_call.kwargs["controller_overrides"])
         self.assertEqual(interactive_call.kwargs["total_eval_agents"], batched.NUM_TOTAL_INTERACTIVE_EVAL_AGENTS)
         self.assertFalse({"sp_maps", "is_regularized", "anchor_maps"} & rows[0].keys())
+
+    def test_repeated_run_entries_keep_distinct_rows_and_step_logs(self):
+        config = {"env": {"dynamics_model": "classic"}, "train": {"device": "cpu"}}
+        env = Mock()
+        env.driver_env._init_regularization_strategy.return_value = (None, None)
+        entries = [(RUN, {"env.sdc_controller": "navi_pid"}), (RUN, {})]
+        with (
+            patch.object(batched, "resolve_checkpoint", return_value=self.checkpoint),
+            patch.object(batched, "prepare_checkpoint_config", return_value=config),
+            patch.object(batched, "load_env", return_value=env),
+            patch.object(batched, "load_policy"),
+            patch.object(batched, "CheckpointEvaluator"),
+            patch.object(batched, "run_mode", return_value=[{"score": 1.0}]) as run_mode,
+        ):
+            rows = batched.evaluate_runs(None, entries, config, {}, self.directory, step_log_dir=self.directory)
+        self.assertEqual([row["entry_id"] for row in rows], [1] * 4 + [2] * 4)
+        self.assertIn("navi_pid", rows[0]["overrides"])
+        self.assertEqual(rows[4]["overrides"], "{}")
+        self.assertNotEqual(
+            run_mode.call_args_list[0].kwargs["step_log_path"], run_mode.call_args_list[4].kwargs["step_log_path"]
+        )
 
 
 if __name__ == "__main__":

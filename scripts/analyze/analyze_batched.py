@@ -35,6 +35,7 @@ import shlex
 import shutil
 import sys
 import tempfile
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -214,8 +215,10 @@ def save_step_log(path, step_logs, metadata):
     print(f"  Step log saved to {path} ({len(columns.get('step', []))} rows)")
 
 
-def step_log_file(directory, path, mode):
-    return directory / f"{re.sub(r'[^A-Za-z0-9._-]+', '_', path).strip('_')}__{mode}.npz"
+def step_log_file(directory, path, mode, entry_id=None):
+    name = re.sub(r"[^A-Za-z0-9._-]+", "_", path).strip("_")
+    suffix = f"__entry_{entry_id}" if entry_id is not None else ""
+    return directory / f"{name}{suffix}__{mode}.npz"
 
 
 def delta_v_summary(group):
@@ -390,11 +393,15 @@ def prepare_checkpoint_config(checkpoint_path, base_config, path, dynamics=None,
     config, stored = load_checkpoint_config(checkpoint_path, base_config)
     if overrides:
         apply_overrides(config, overrides, base_config)
-    checkpoint_env = config.get("env", {}) if stored else {
-        key.removeprefix("env."): value
-        for key, value in (overrides or {}).items()
-        if key in ("env.dynamics_model", "env.navigation")
-    }
+    checkpoint_env = (
+        config.get("env", {})
+        if stored
+        else {
+            key.removeprefix("env."): value
+            for key, value in (overrides or {}).items()
+            if key in ("env.dynamics_model", "env.navigation")
+        }
+    )
     configured_dynamics = checkpoint_env.get("dynamics_model")
     if not stored and checkpoint_env.get("navigation") not in (0, 1):
         raise ValueError(f"{path}: checkpoint missing full_args; explicitly set --env.navigation=0 or 1 in the batch")
@@ -418,13 +425,18 @@ def prepare_checkpoint_config(checkpoint_path, base_config, path, dynamics=None,
 
 def evaluate_runs(api, entries, base_config, dynamics, dataset_root, no_cached=False, step_log_dir=None):
     all_rows = []
-    for path, overrides in entries:
+    path_counts = Counter(path for path, _ in entries)
+    for entry_id, (path, overrides) in enumerate(entries, 1):
         print(f"\nEvaluating {path}")
         checkpoint_path = resolve_checkpoint(api, path, no_cached=no_cached)
         config = prepare_checkpoint_config(checkpoint_path, base_config, path, dynamics.get(path), overrides)
 
         policy_config = make_eval_config(
-            config, f"{dataset_root}/{TRAIN_MAP_DIR}", control_mode="control_vehicles", num_maps=50_000, overrides=overrides
+            config,
+            f"{dataset_root}/{TRAIN_MAP_DIR}",
+            control_mode="control_vehicles",
+            num_maps=50_000,
+            overrides=overrides,
         )
         env = load_env(ENV_NAME, policy_config)
         bc_anchor = None
@@ -465,13 +477,22 @@ def evaluate_runs(api, entries, base_config, dynamics, dataset_root, no_cached=F
                 controller_overrides=controllers,
                 total_eval_agents=total_agents,
                 overrides=overrides,
-                step_log_path=None if step_log_dir is None else step_log_file(step_log_dir, path, name),
+                step_log_path=None
+                if step_log_dir is None
+                else step_log_file(step_log_dir, path, name, entry_id if path_counts[path] > 1 else None),
                 bc_anchor=bc_anchor,
-                step_log_metadata={"run_path": path, "dynamics": config["env"]["dynamics_model"]},
+                step_log_metadata={
+                    "run_path": path,
+                    "dynamics": config["env"]["dynamics_model"],
+                    "entry_id": entry_id,
+                    "overrides": overrides,
+                },
             )
             for row in rows:
                 row["run_path"] = path
                 row["dynamics"] = config["env"]["dynamics_model"]
+                row["entry_id"] = entry_id
+                row["overrides"] = json.dumps(overrides, sort_keys=True)
             all_rows.extend(rows)
     return all_rows
 
@@ -501,7 +522,7 @@ def main(argv=None):
     df.to_csv(args.output_csv, index=False)
     print(f"\nResults saved to {args.output_csv} ({len(df)} rows)")
     if not df.empty:
-        summary = df.groupby(["run_path", "mode"]).agg(
+        summary = df.groupby(["entry_id", "run_path", "mode"]).agg(
             scenes=("score", "count"),
             score=("score", "mean"),
             collision_rate=("collision_rate", "mean"),
@@ -510,7 +531,7 @@ def main(argv=None):
         )
         print(f"\n{summary}")
         dv_columns = ["delta_v_count", "delta_v_sum", "delta_v_max", "delta_v_under_1mph"]
-        print(df.groupby(["run_path", "mode"])[dv_columns].apply(delta_v_summary))
+        print(df.groupby(["entry_id", "run_path", "mode"])[dv_columns].apply(delta_v_summary))
     return df
 
 

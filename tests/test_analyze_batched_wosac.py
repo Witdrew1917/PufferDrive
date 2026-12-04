@@ -41,7 +41,7 @@ class TestAnalyzeBatchedWosac(unittest.TestCase):
             torch.save({"full_args": copy.deepcopy(base)}, checkpoint)
             entries = [
                 (RUN, {"env.goal_obs_dropout_prob": 0.0}),
-                ("entity/project/other", {}),
+                (RUN, {}),
             ]
             results = pd.DataFrame(
                 {"realism_meta_score": [0.25, 0.75], "likelihood_linear_speed": [0.2, 0.8]},
@@ -63,7 +63,10 @@ class TestAnalyzeBatchedWosac(unittest.TestCase):
 
             self.assertEqual(len(pd.read_csv(output)), 4)
             self.assertEqual(df["scenario_id"].tolist(), ["scene-a", "scene-b"] * 2)
-            self.assertEqual(df["run_path"].tolist(), [RUN, RUN, "entity/project/other", "entity/project/other"])
+            self.assertEqual(df["run_path"].tolist(), [RUN] * 4)
+            self.assertEqual(df["entry_id"].tolist(), [1, 1, 2, 2])
+            self.assertIn("goal_obs_dropout_prob", df["overrides"].iloc[0])
+            self.assertEqual(df["overrides"].iloc[2], "{}")
             self.assertTrue(df["kinematic_metrics"].isna().all())
             self.assertEqual(load_env.return_value.close.call_count, 2)
             self.assertEqual(download.call_count, 2)
@@ -87,7 +90,7 @@ class TestAnalyzeBatchedWosac(unittest.TestCase):
         ):
             evaluator.return_value.evaluate.side_effect = RuntimeError("evaluation failed")
             with self.assertRaisesRegex(RuntimeError, "evaluation failed"):
-                batched.evaluate_runs(Mock(), [(RUN, {})], config, {})
+                batched.evaluate_runs(Mock(), [(RUN, {})], config, {}, Path("."))
             load_env.return_value.close.assert_called_once()
 
 

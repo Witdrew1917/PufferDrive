@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.analyze import eval_to_tex, wosac_to_tex
+from results import eval_to_tex, wosac_to_tex
 
 
 class TestEvalToTex(unittest.TestCase):
@@ -23,8 +23,28 @@ class TestEvalToTex(unittest.TestCase):
             identities, metrics, groups = eval_to_tex.read_summary(path, all_metrics=True)
             table = wosac_to_tex.render_table(identities, metrics, groups, 3)
             self.assertEqual(len(groups), 4)
-            self.assertIn(r"model\_1.pt & womd & sp\_train & 100 & 2 & 0.500 & 0.200 & -- & 5.000 \\", table)
-            self.assertIn(r"model\_1.pt & womd & hr & 100 & 1 & 0.900 & 0.100 & 0.200 & 2.000 \\", table)
+            self.assertIn(r"$0.500 \pm 0.300$", table)
+            self.assertIn(r"$0.200 \pm 0.200$", table)
+            self.assertIn(r"$\mbox{--}$", table)
+            self.assertIn(r"$0.900 \pm 0.000$", table)
+            self.assertIn(r"$5.000 \pm 4.000$", table)
+
+    def test_interleaved_entry_ids_remain_separate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "results.csv"
+            path.write_text(
+                "run_path,checkpoint,entry_id,dataset,mode,scene_idx,score\n"
+                "entity/project/run,path/model.pt,1,womd,train,0,0.2\n"
+                "entity/project/run,path/model.pt,2,womd,train,0,0.8\n"
+                "entity/project/run,path/model.pt,1,womd,train,1,0.4\n",
+                encoding="utf-8",
+            )
+            identities, metrics, groups = eval_to_tex.read_summary(path)
+            table = wosac_to_tex.render_table(identities, metrics, groups, 3)
+            self.assertEqual(len(groups), 2)
+            self.assertIn(r"$0.300 \pm 0.100$", table)
+            self.assertIn(r"$0.800 \pm 0.000$", table)
+            self.assertNotIn("model.pt", table)
 
     def test_cli_writes_output_and_rejects_wosac_input(self):
         with tempfile.TemporaryDirectory() as directory:

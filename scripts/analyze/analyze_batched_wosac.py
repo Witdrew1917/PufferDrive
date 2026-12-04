@@ -24,6 +24,7 @@ Verified local artifacts are reused unless --no-cached is supplied.
 import argparse
 import ast
 import copy
+import json
 import shlex
 import shutil
 import sys
@@ -96,7 +97,7 @@ def apply_overrides(config, overrides, reference_config):
         target[parts[-1]] = value
 
 
-def make_wosac_config(cpt_config, dataset_root: str,  overrides=None):
+def make_wosac_config(cpt_config, dataset_root: str, overrides=None):
     config = copy.deepcopy(cpt_config)
     config["env"].update(
         map_dir=f"{dataset_root}/{WOSAC_MAP_DIR}",
@@ -281,11 +282,15 @@ def prepare_checkpoint_config(checkpoint_path, base_config, path, dynamics=None,
     config, stored = load_checkpoint_config(checkpoint_path, base_config)
     if overrides:
         apply_overrides(config, overrides, base_config)
-    checkpoint_env = config.get("env", {}) if stored else {
-        key.removeprefix("env."): value
-        for key, value in (overrides or {}).items()
-        if key in ("env.dynamics_model", "env.navigation")
-    }
+    checkpoint_env = (
+        config.get("env", {})
+        if stored
+        else {
+            key.removeprefix("env."): value
+            for key, value in (overrides or {}).items()
+            if key in ("env.dynamics_model", "env.navigation")
+        }
+    )
     configured_dynamics = checkpoint_env.get("dynamics_model")
     if not stored and checkpoint_env.get("navigation") not in (0, 1):
         raise ValueError(f"{path}: checkpoint missing full_args; explicitly set --env.navigation=0 or 1 in the batch")
@@ -311,7 +316,7 @@ def evaluate_runs(api, entries, base_config, dynamics, dataset_root, no_cached=F
     from pufferlib.ocean.benchmark.evaluator import WOSACEvaluator
 
     all_rows = []
-    for path, overrides in entries:
+    for entry_id, (path, overrides) in enumerate(entries, 1):
         print(f"\nEvaluating {path}")
         checkpoint_path = resolve_checkpoint(api, path, no_cached=no_cached)
         config = prepare_checkpoint_config(checkpoint_path, base_config, path, dynamics.get(path), overrides)
@@ -328,6 +333,8 @@ def evaluate_runs(api, entries, base_config, dynamics, dataset_root, no_cached=F
         for scenario_id, row in results.iterrows():
             entry = {
                 "run_path": path,
+                "entry_id": entry_id,
+                "overrides": json.dumps(overrides, sort_keys=True),
                 "checkpoint": str(checkpoint_path),
                 "scenario_id": scenario_id,
                 "dynamics": config["env"]["dynamics_model"],
@@ -358,7 +365,7 @@ def main(argv=None):
     df.to_csv(args.output_csv, index=False)
     print(f"\nResults saved to {args.output_csv} ({len(df)} rows)")
     if not df.empty:
-        summary = df.groupby("run_path")["realism_meta_score"].agg(["mean", "sem", "count"])
+        summary = df.groupby(["entry_id", "run_path"])["realism_meta_score"].agg(["mean", "sem", "count"])
         summary = summary.rename(columns={"mean": "realism_mean", "sem": "realism_sem", "count": "n_scenarios"})
         print(f"\n{summary}")
     return df
