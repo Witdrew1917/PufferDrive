@@ -1,12 +1,12 @@
 #!/bin/bash
 
-CONTAINER="/staging/agp/containers/spicy_cuda12.2_261130.sif"
+CONTAINER="/staging/agp/containers/spicy_cuda12.2_261206.sif"
 SPICY_DATASET_ROOT="/open_datasets/waymo/data/gpudrive/spicy_bins"
 ZBIN_DATASET_ROOT="/open_datasets/waymo/data/gpudrive/bin"
 OUTPUT_DIR="/staging/agp/projects/pufferdrive/experiments"
 
-NUPLAN_DATA_ROOT="/open_datasets/nuplan/dataset"
-NUPLAN_MAPS_ROOT="/open_datasets/nuplan/dataset/maps"
+NUPLAN_DATA_ROOT="/open_datasets/nuplan/data/dataset"
+NUPLAN_MAPS_ROOT="/open_datasets/nuplan/data/dataset/maps"
 NUPLAN_MAP_VERSION="nuplan-maps-v1.0"
 NUPLAN_EXP_ROOT="/staging/agp/projects/pufferdrive/nuplan"
 NUPLAN_DEVKIT_ROOT="/nuplan"
@@ -25,6 +25,7 @@ singularity exec --nv \
   --bind "$NUPLAN_DATA_ROOT":"$NUPLAN_DATA_ROOT" \
   --bind /staging:/staging \
   --bind /workspaces:/workspaces \
+  --bind /open_datasets:/open_datasets \
   --env NUPLAN_DATA_ROOT="$NUPLAN_DATA_ROOT" \
   --env NUPLAN_MAPS_ROOT="$NUPLAN_MAPS_ROOT" \
   --env NUPLAN_MAP_VERSION="$NUPLAN_MAP_VERSION" \
