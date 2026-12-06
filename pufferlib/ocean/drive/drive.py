@@ -121,6 +121,7 @@ class Drive(pufferlib.PufferEnv):
         reg_mode="None",
         anchor_cpt_path=None,
         pid_anchor_smearing=0.0,
+        pid_fully_smear_long_actions=0.0,
         uses_memory=False,
         memory_size=0,
         fix_rewards=False,
@@ -157,6 +158,7 @@ class Drive(pufferlib.PufferEnv):
         # env
         self.extra_value_components = extra_value_components
         self.pid_anchor_smearing = pid_anchor_smearing
+        self.pid_fully_smear_long_actions = pid_fully_smear_long_actions
         self.dt = dt
         self.render_mode = render_mode
         self.num_maps = num_maps

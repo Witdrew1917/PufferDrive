@@ -21,12 +21,12 @@ SMART is not goal-conditioned, unlike the PufferDrive policies.
 Usage:
     python scripts/analyze/analyze_smart_wosac.py --ckpt smart.ckpt --catk-dir /scratch/cache/SMART/validation \
         --dataset-root resources/drive/binaries
-    # explicit puffer <-> catk mapping (CSV header: puffer_scenario_id,catk_scenario_id), save rollouts:
+    # explicit puffer <-> catk mapping (e.g. mapping.csv written by scripts/build_smart_labels.py --map-dirs),
+    # save rollouts:
     python scripts/analyze/analyze_smart_wosac.py ... --mapping map.csv --save-rollouts results/smart_rollouts
 """
 
 import argparse
-import csv
 import os
 import pickle
 import sys
@@ -138,7 +138,7 @@ class SMARTWOSACEvaluator(WOSACEvaluator):
         self._batch_idx = 0
 
     def _load_scene(self, scenario_id):
-        path = os.path.join(self.catk_dir, f"{self.mapping.get(scenario_id, scenario_id)}.pkl")
+        path = self.mapping.get(scenario_id) or os.path.join(self.catk_dir, f"{scenario_id}.pkl")
         if not os.path.exists(path):
             return None
         with open(path, "rb") as f:
@@ -224,11 +224,11 @@ class SMARTWOSACEvaluator(WOSACEvaluator):
         return df
 
 
-def load_mapping(path):
-    if path is None:
-        return {}
-    with open(path) as f:
-        return {r["puffer_scenario_id"]: r["catk_scenario_id"] for r in csv.DictReader(f)}
+def load_mapping(path, catk_dir):
+    """``{puffer_scenario_id: catk pkl path}``; empty (identical ids in ``catk_dir``) without a mapping CSV."""
+    from pufferlib.ocean.smart import distill
+
+    return {} if path is None else distill.load_mapping(path, catk_dir)
 
 
 def parse_args(argv=None):
@@ -242,7 +242,12 @@ def parse_args(argv=None):
         help=f"PufferDrive dataset root; maps are read from <root>/{batched.WOSAC_MAP_DIR}",
     )
     parser.add_argument("--map-dir", default=None, help="Override the PufferDrive map dir")
-    parser.add_argument("--mapping", default=None, help="CSV: puffer_scenario_id,catk_scenario_id")
+    parser.add_argument(
+        "--mapping",
+        default=None,
+        help="Mapping CSV, e.g. <labels>/mapping.csv from scripts/build_smart_labels.py "
+        "(puffer_scenario_id + catk_path, or catk_scenario_id resolved in --catk-dir)",
+    )
     parser.add_argument("--num-rollouts", type=int, default=batched.WOSAC_NUM_ROLLOUTS)
     parser.add_argument("--max-batches", type=int, default=batched.WOSAC_MAX_BATCHES)
     parser.add_argument("--target-scenarios", type=int, default=1000)
@@ -304,7 +309,7 @@ def main(argv=None):
             config,
             model,
             args.catk_dir,
-            load_mapping(args.mapping),
+            load_mapping(args.mapping, args.catk_dir),
             sampling,
             args.smart_batch_size,
             args.missing,

@@ -15,6 +15,7 @@ Soft labels per action head are linear in the token distribution: ``q_h = p_toke
 ``W_h[token]`` is the two-hot encoding of that token's first sub-step on the head's bins.
 """
 
+import csv
 import os
 import pickle
 from collections.abc import Sequence
@@ -171,6 +172,122 @@ _AGENT_TIME_KEYS = ("valid_mask", "position", "heading", "velocity")
 def load_catk_scenario(path: str) -> dict:
     with open(path, "rb") as f:
         return pickle.load(f)
+
+
+# ---------------------------------------------------------------------------
+# PufferDrive map <-> catk scenario mapping
+# ---------------------------------------------------------------------------
+
+PUFFER_SCENARIO_ID_LEN = 16  # Drive.scenario_id is char[16]
+_ZBIN_VERSION, _ZBIN_NUM_SECTIONS, _ZBIN_SCENARIO_ID_SIZE = 14, 4, 512  # see drive/zbin.h
+MAPPING_FIELDS = ("puffer_scenario_id", "catk_scenario_id", "catk_path", "map_file")
+
+
+def _cstr(raw: bytes) -> str:
+    return raw.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+
+
+def read_map_scenario_id(path: str) -> str:
+    """Scenario id stored in a PufferDrive map binary (legacy .bin or zdrive v14 zbin), as stored on disk.
+
+    The simulator exposes only the first ``PUFFER_SCENARIO_ID_LEN`` characters (``puffer_scenario_id``).
+    """
+    with open(path, "rb") as f:
+        raw = f.read(8 + 4 * _ZBIN_NUM_SECTIONS)
+        if len(raw) == 8 + 4 * _ZBIN_NUM_SECTIONS:
+            version, n_sections = np.frombuffer(raw[:8], dtype="<u4")
+            offsets = np.frombuffer(raw[8:], dtype="<u4")
+            header_bytes = 8 + 4 * int(n_sections)
+            is_zbin = (
+                version == _ZBIN_VERSION
+                and _ZBIN_NUM_SECTIONS <= n_sections <= 64
+                and offsets[0] == header_bytes
+                and np.all(np.diff(offsets.astype(np.int64)) >= 0)
+                and offsets[-1] <= os.path.getsize(path)
+            )
+            if is_zbin:
+                f.seek(int(offsets[0]))
+                return _cstr(f.read(_ZBIN_SCENARIO_ID_SIZE))
+        f.seek(0)
+        return _cstr(f.read(PUFFER_SCENARIO_ID_LEN))
+
+
+def puffer_scenario_id(scenario_id: str) -> str:
+    return scenario_id[:PUFFER_SCENARIO_ID_LEN]
+
+
+def index_catk_dirs(catk_dirs: Sequence[str]) -> dict[str, str]:
+    """``{catk_scenario_id: path}`` over all ``<id>.pkl`` files; earlier directories take precedence."""
+    index: dict[str, str] = {}
+    for d in catk_dirs:
+        with os.scandir(d) as it:
+            for e in it:
+                if e.name.endswith(".pkl"):
+                    index.setdefault(e.name[:-4], e.path)
+    return index
+
+
+def build_scenario_mapping(
+    map_dirs: Sequence[str], catk_dirs: Sequence[str]
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """Match every PufferDrive map (``*.bin`` in ``map_dirs``) to its catk cached scenario by scenario id.
+
+    Both are keyed by the Waymo scenario id: map binaries store it in their header, catk names its cache
+    files ``<scenario_id>.pkl``. Returns ``(matched, unmatched)`` rows (fields ``MAPPING_FIELDS``; unmatched
+    rows have empty catk fields), unique per ``puffer_scenario_id`` (first map file wins).
+    """
+    catk = index_catk_dirs(catk_dirs)
+    by_prefix: dict[str, list[str]] = {}
+    for cid in catk:
+        by_prefix.setdefault(puffer_scenario_id(cid), []).append(cid)
+
+    matched, unmatched, seen = [], [], set()
+    for d in map_dirs:
+        for name in sorted(os.listdir(d)):
+            if not name.endswith(".bin"):
+                continue
+            map_file = os.path.join(d, name)
+            sid = read_map_scenario_id(map_file)
+            pid = puffer_scenario_id(sid)
+            if pid in seen:
+                continue
+            seen.add(pid)
+            cid = sid if sid in catk else None
+            if cid is None and len(by_prefix.get(pid, [])) == 1:  # id truncated in the map file
+                cid = by_prefix[pid][0]
+            row = {
+                "puffer_scenario_id": pid,
+                "catk_scenario_id": cid or "",
+                "catk_path": catk[cid] if cid else "",
+                "map_file": map_file,
+            }
+            (matched if cid else unmatched).append(row)
+    return matched, unmatched
+
+
+def save_mapping(path: str, rows: Sequence[dict[str, str]]) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=MAPPING_FIELDS, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def load_mapping(path: str, catk_dir: str | None = None) -> dict[str, str]:
+    """``{puffer_scenario_id: catk pkl path}`` from a mapping CSV.
+
+    Uses the ``catk_path`` column if present, otherwise ``<catk_dir>/<catk_scenario_id>.pkl``.
+    """
+    out = {}
+    with open(path) as f:
+        for r in csv.DictReader(f):
+            p = r.get("catk_path") or ""
+            if not p:
+                if catk_dir is None:
+                    raise ValueError(f"{path} has no catk_path column; pass the catk directory")
+                p = os.path.join(catk_dir, f"{r['catk_scenario_id']}.pkl")
+            out[r["puffer_scenario_id"]] = p
+    return out
 
 
 def make_phase_shifted(scenario: dict, phase: int) -> dict:

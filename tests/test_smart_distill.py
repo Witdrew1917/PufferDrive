@@ -1,5 +1,6 @@
 import math
 
+import numpy as np
 import pytest
 import torch
 
@@ -195,3 +196,49 @@ def test_distiller_loss_mixing(tmp_path):
     soft = torch.stack([-(qh * torch.log_softmax(lg, -1)).sum(-1) for qh, lg in zip(q, pol.logits)]).mean(0)
     mixed = torch.tensor([True, False, True, False])
     torch.testing.assert_close(d.loss(pol, None, actions, tidx, tlogits, mixed), torch.where(mixed, soft, hard).mean())
+
+
+def _write_legacy_map(path, scenario_id):
+    with open(path, "wb") as f:
+        f.write(scenario_id.encode().ljust(16, b"\x00")[:16] + b"\x00" * 64)
+
+
+def _write_zbin_map(path, scenario_id):
+    n_sections = 4
+    header = 8 + 4 * n_sections
+    sid = scenario_id.encode().ljust(512, b"\x00")
+    offsets = [header, header + len(sid), header + len(sid), header + len(sid)]
+    with open(path, "wb") as f:
+        f.write(np.array([14, n_sections, *offsets], dtype="<u4").tobytes() + sid)
+
+
+def test_scenario_mapping_from_map_dirs(tmp_path):
+    train, val, catk_a, catk_b = (tmp_path / d for d in ("train", "val", "catk_a", "catk_b"))
+    for d in (train, val, catk_a, catk_b):
+        d.mkdir()
+    _write_legacy_map(train / "map_000.bin", "aaaaaaaaaaaaaaaa")
+    _write_zbin_map(train / "map_001.bin", "bbbbbbbbbbbbbbbb")
+    _write_legacy_map(train / "map_002.bin", "map_002")  # no catk counterpart
+    _write_legacy_map(val / "map_000.bin", "aaaaaaaaaaaaaaaa")  # duplicate scenario
+    _write_zbin_map(val / "map_001.bin", "c" * 20)  # truncated to 16 chars in the simulator
+    for d, sid in ((catk_a, "aaaaaaaaaaaaaaaa"), (catk_b, "bbbbbbbbbbbbbbbb"), (catk_b, "c" * 20)):
+        (d / f"{sid}.pkl").write_bytes(b"")
+    (train / "map_000.navi").write_bytes(b"")
+
+    assert distill.read_map_scenario_id(str(train / "map_001.bin")) == "b" * 16
+    assert distill.read_map_scenario_id(str(val / "map_001.bin")) == "c" * 20
+
+    matched, unmatched = distill.build_scenario_mapping([str(train), str(val)], [str(catk_a), str(catk_b)])
+    got = {r["puffer_scenario_id"]: (r["catk_scenario_id"], r["catk_path"]) for r in matched}
+    assert got == {
+        "a" * 16: ("a" * 16, str(catk_a / f"{'a' * 16}.pkl")),
+        "b" * 16: ("b" * 16, str(catk_b / f"{'b' * 16}.pkl")),
+        "c" * 16: ("c" * 20, str(catk_b / f"{'c' * 20}.pkl")),
+    }
+    assert [r["puffer_scenario_id"] for r in unmatched] == ["map_002"]
+
+    path = tmp_path / "mapping.csv"
+    distill.save_mapping(str(path), matched)
+    assert distill.load_mapping(str(path)) == {k: v[1] for k, v in got.items()}
+    path.write_text("puffer_scenario_id,catk_scenario_id\nx,y\n")
+    assert distill.load_mapping(str(path), "/catk") == {"x": "/catk/y.pkl"}
