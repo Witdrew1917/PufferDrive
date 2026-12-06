@@ -292,6 +292,7 @@ class PuffeRL:
         # We only do this for the driver env to save memory
         self.reg_mode = full_args["env"]["reg_mode"]
         self.pid_anchor_smearing = full_args["env"]["pid_anchor_smearing"]
+        self.pid_fully_smear_long_actions = full_args["env"]["pid_fully_smear_long_actions"]
         self.bc_anchor, self.data = self.vecenv.driver_env._init_regularization_strategy(device=config["device"])
         self.uses_pid_anchor = self.reg_mode in ("kl_pid_anchor", "kl_joint_anchor")
         self.uses_bc_anchor = self.reg_mode in ("kl_anchor", "kl_joint_anchor")
@@ -803,7 +804,10 @@ class PuffeRL:
                 for h, head in enumerate(logits):
                     log_p = torch.log_softmax(head.reshape(-1, head.shape[-1]).float(), dim=-1)  # [B, n_bins_h]
                     q = F.one_hot(safe_targets[:, h], num_classes=head.shape[-1]).float()      # [B, n_bins_h]
-                    q = pufferlib.pytorch.smear_categorical_targets(q, self.pid_anchor_smearing)
+                    if h == 0 and self.pid_fully_smear_long_actions:
+                        q = torch.full_like(q, 1.0 / q.shape[-1])
+                    else:
+                        q = pufferlib.pytorch.smear_categorical_targets(q, self.pid_anchor_smearing)
                     q_log_q = torch.special.xlogy(q, q)
                     per_sample_entropy -= q_log_q.sum(-1)
                     per_sample_kl += (q_log_q - q * log_p).sum(-1)  # KL(q || p)
