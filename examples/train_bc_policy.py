@@ -10,6 +10,10 @@ Usage:
     # Distil SMART: soft labels from scripts/build_smart_labels.py (delta_local only)
     python examples/train_bc_policy.py train --teacher-labels resources/drive/smart_labels/training \
         --teacher-val-labels resources/drive/smart_labels/validation --alpha 0.1 --tau 1.0
+
+    # CAT-K closed-loop finetuning of a BC checkpoint (delta_local only)
+    python examples/train_bc_policy.py finetune --ckpt models/anchors/bc_delta_local_1200maps_06r119vy.pt \
+        --num-maps 1200 --lr 5e-5 --top-k 32
 """
 
 import argparse
@@ -782,18 +786,30 @@ def finetune(
     ckpt_path: str,
     map_dir: str = None,
     num_maps_override: int = None,
+    lr_override: float = None,
+    top_k: int = 32,
+    max_dev: float = None,
 ):
     output_sizes = get_output_sizes(dynamics_model)
     run = wandb.init(
         project="delta_bc_corl_26",
         tags=["bc_policy", dynamics_model] + (["finetune"]),
-        config={**TRAIN_DEFAULTS, "dynamics_model": dynamics_model, "output_sizes": output_sizes},
+        config={
+            **TRAIN_DEFAULTS,
+            "dynamics_model": dynamics_model,
+            "output_sizes": output_sizes,
+            "init_checkpoint": ckpt_path,
+            "catk_top_k": top_k,
+            "catk_max_dev": max_dev,
+        },
     )
     # Apply CLI overrides to wandb config
     if num_maps_override is not None:
         wandb.config.update({"num_maps": num_maps_override}, allow_val_change=True)
     if map_dir is not None:
         wandb.config.update({"map_dir": map_dir}, allow_val_change=True)
+    if lr_override is not None:
+        wandb.config.update({"learning_rate": lr_override}, allow_val_change=True)
 
     config = wandb.config
 
@@ -889,7 +905,7 @@ def finetune(
         if epoch > 0 and epoch % resample_every == 0:
             driver_env.resample_maps()
 
-        cl_obs, cl_labels, cl_mask = sample_bc_rollout(env, policy, device)
+        cl_obs, cl_labels, cl_mask = sample_bc_rollout(env, policy, device, top_k=top_k, max_dev=max_dev)
         dataloader = DataLoader(
             TensorDataset(cl_obs[cl_mask], cl_labels[cl_mask]), batch_size=batch_size, shuffle=True
         )
@@ -1334,6 +1350,15 @@ def parse_args():
         if name == "multi":
             p.add_argument("--map-dir", type=str, default=None, help="Override map_dir for all runs")
 
+    p = sub.add_parser("finetune", help="CAT-K closed-loop finetuning of a BC checkpoint (delta_local only)")
+    p.add_argument("--dynamics", choices=["delta_local"], default="delta_local")
+    p.add_argument("--ckpt", type=str, required=True, help="BC checkpoint to finetune")
+    p.add_argument("--map-dir", type=str, default=None, help="Override map_dir")
+    p.add_argument("--num-maps", type=int, default=None, help="Override num_maps")
+    p.add_argument("--lr", type=float, default=None, help="Override learning_rate (catk uses 5e-5)")
+    p.add_argument("--top-k", type=int, default=32, help="CAT-K: joint actions considered per step")
+    p.add_argument("--max-dev", type=float, default=None, help="Drop samples further than this [m] from GT")
+
     return parser.parse_args()
 
 
@@ -1354,6 +1379,17 @@ if __name__ == "__main__":
             tau=args.tau,
             topk=args.topk,
             t_min=args.t_min,
+        )
+
+    elif args.mode == "finetune":
+        finetune(
+            dynamics_model=args.dynamics,
+            ckpt_path=args.ckpt,
+            map_dir=args.map_dir,
+            num_maps_override=args.num_maps,
+            lr_override=args.lr,
+            top_k=args.top_k,
+            max_dev=args.max_dev,
         )
 
     elif args.mode == "multi":
