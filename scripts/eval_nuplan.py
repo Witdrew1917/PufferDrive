@@ -135,13 +135,16 @@ def summarize(output_dir: Path) -> dict[str, object]:
 
 
 def nuboard_command(run_dir: Path, devkit_root: Path, port: int) -> list[str]:
-    """run_nuboard.py over every challenge of a finished run (or a single challenge dir)."""
+    """run_nuboard.py over every challenge of a finished run (or a single challenge dir), through the launcher that
+    lets the logs be viewed without their .db files (pufferlib/ocean/cosim/nuplan/nuboard.py)."""
     files = sorted(Path(run_dir).rglob("nuboard_*.nuboard"))
     if not files:
         raise FileNotFoundError(f"no nuboard_*.nuboard under {run_dir}")
     unused = _quote(Path(run_dir).resolve())  # data/sensor roots: never read, the logs carry the scenarios
     return [
         sys.executable,
+        "-m",
+        "pufferlib.ocean.cosim.nuplan.nuboard",
         str(devkit_root / "nuplan/planning/script/run_nuboard.py"),
         "simulation_path=[" + ",".join(_quote(f.resolve()) for f in files) + "]",
         "scenario_builder.db_files=[]",  # only the map factory is used; don't scan a split's .db files
@@ -149,6 +152,21 @@ def nuboard_command(run_dir: Path, devkit_root: Path, port: int) -> list[str]:
         f"scenario_builder.sensor_root={unused}",
         f"port_number={port}",
     ]
+
+
+def nuboard_db_dirs(split_dir: Optional[str], data_root: Optional[str]) -> list[str]:
+    """Local dirs searched for the logs' .db files: --split-dir, else every <data-root>/nuplan-v1.1/splits/<split>."""
+    if split_dir:
+        return [split_dir]
+    if not data_root:
+        return []
+    return sorted(str(d) for d in (Path(data_root) / "nuplan-v1.1" / "splits").glob("*") if d.is_dir())
+
+
+def missing_dbs(run_dir: Path, db_dirs: Sequence[str]) -> list[str]:
+    """Logs of a run (simulation_log/<planner>/<scenario type>/<log>/<token>/) without a local <log>.db."""
+    logs = {p.parent.parent.name for p in Path(run_dir).rglob("simulation_log/*/*/*/*/*.msgpack.xz")}
+    return sorted(log for log in logs if not any((Path(d) / f"{log}.db").is_file() for d in db_dirs))
 
 
 def main(argv=None) -> int:
@@ -188,12 +206,22 @@ def main(argv=None) -> int:
         # The logs pickle interPlan scenarios and PufferDrivePlanner: unpickling needs the eval's PYTHONPATH.
         cmd = nuboard_command(Path(args.nuboard), roots["NUPLAN_DEVKIT_ROOT"], args.port)
         print(" \\\n  ".join(cmd), flush=True)
+        db_dirs = nuboard_db_dirs(args.split_dir, args.data_root)
+        missing = missing_dbs(Path(args.nuboard), db_dirs)
+        if missing:
+            print(
+                f"{len(missing)} log(s) have no local .db (searched: {', '.join(db_dirs) or 'nothing'}; set "
+                "--split-dir or --data-root): their scenarios are shown without expert trajectory, mission goal, "
+                "route and traffic lights.",
+                flush=True,
+            )
         if args.dry_run:
             return 0
         print(
             f"nuBoard: http://localhost:{args.port} (from a laptop: ssh -L {args.port}:{socket.gethostname()}:{args.port} <login node>)"
         )
-        return subprocess.run(cmd, env=dict(os.environ, PYTHONPATH=pythonpath(roots)), cwd=REPO_DIR).returncode
+        env = dict(os.environ, PYTHONPATH=pythonpath(roots), PUFFERDRIVE_NUBOARD_DB_DIRS=os.pathsep.join(db_dirs))
+        return subprocess.run(cmd, env=env, cwd=REPO_DIR).returncode
     if args.suite is None:
         parser.error("--suite is required")
 

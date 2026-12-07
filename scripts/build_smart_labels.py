@@ -75,6 +75,8 @@ def main(argv=None):
         parser.error("--mapping-only requires --map-dirs")
     if not args.mapping_only and args.ckpt is None:
         parser.error("--ckpt is required unless --mapping-only")
+    if not args.mapping_only:
+        distill.require_smart_deps()  # fail before the (slow) mapping step
 
     pairs = resolve_pairs(args)
     if args.mapping_only:

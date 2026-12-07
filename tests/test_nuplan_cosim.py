@@ -379,3 +379,59 @@ def test_runner_overrides_compose_into_the_suite_contract(
             "env.dynamics_model=jerk"
         ]
         assert planner.checkpoint is None and cfg.output_dir == str(tmp_path / challenge)
+
+
+def test_nuboard_unpickles_logs_from_another_machine(tmp_path, monkeypatch):
+    """A scenario pickled on the cluster: its map root and DB don't exist here (eval_nuplan.py --nuboard)."""
+    pytest.importorskip("geopandas", reason="nuplan-devkit dependencies not installed (see docs/nuplan_eval.md)")
+    pytest.importorskip("nuplan")
+    from nuplan.common.actor_state.vehicle_parameters import get_pacifica_parameters
+    from nuplan.database.maps_db.gpkg_mapsdb import GPKGMapsDB
+    from nuplan.planning.scenario_builder.nuplan_db.nuplan_scenario import NuPlanScenario
+
+    from pufferlib.ocean.cosim.nuplan import nuboard
+
+    for cls in (NuPlanScenario, GPKGMapsDB):  # patch_scenarios patches the classes; restore them after the test
+        for name in (
+            "__init__",
+            "get_expert_ego_trajectory",
+            "get_mission_goal",
+            "get_expert_goal_state",
+            "get_route_roadblock_ids",
+            "get_traffic_light_status_at_iteration",
+        ):
+            if hasattr(cls, name):
+                monkeypatch.setattr(cls, name, getattr(cls, name))
+    local_maps, local_dbs = tmp_path / "maps", tmp_path / "dbs"
+    local_maps.mkdir()
+    local_dbs.mkdir()
+
+    def stored(log):
+        state = (
+            "/cluster/nuplan/splits/val",
+            f"/cluster/nuplan/splits/val/{log}.db",
+            "token",
+            0,
+            "type",
+            "/cluster/nuplan/maps",
+            "nuplan-maps-v1.0",
+            "us-nv-las-vegas-strip",
+            None,
+            get_pacifica_parameters(),
+            None,
+        )
+        return functools.partial(NuPlanScenario, *state)
+
+    nuboard.patch_scenarios(str(local_maps), [str(local_dbs)])
+
+    no_db = stored("2021.01.01.00.00.00_veh-1_0_1")()  # unpatched: os.makedirs("/cluster/...") + S3 download
+    assert getattr(no_db, nuboard.NO_DB) and no_db.map_root == str(local_maps)
+    assert list(no_db.get_expert_ego_trajectory()) == [] and no_db.get_route_roadblock_ids() == []
+    assert no_db.get_mission_goal() is None and list(no_db.get_traffic_light_status_at_iteration(0)) == []
+    assert pickle.loads(pickle.dumps(no_db)).map_root == str(local_maps)
+
+    (local_dbs / "2021.01.01.00.00.00_veh-2_0_1.db").touch()
+    copied = stored("2021.01.01.00.00.00_veh-2_0_1")()
+    assert not getattr(copied, nuboard.NO_DB) and copied._log_file == str(
+        local_dbs / "2021.01.01.00.00.00_veh-2_0_1.db"
+    )

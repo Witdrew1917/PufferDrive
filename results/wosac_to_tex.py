@@ -17,6 +17,7 @@ import math
 import statistics
 import sys
 from pathlib import Path
+import numpy as np
 
 
 IDENTITY_COLUMNS = (
@@ -140,8 +141,8 @@ def render_table(identities, metrics, groups, precision):
         for metric in metrics:
             values = group["values"][metric]
             if values:
-                mean = math.fsum(values) / len(values)
-                cells.append(f"${mean:.{precision}f} \\pm {statistics.pstdev(values):.{precision}f}$")
+                values = np.asarray(values)
+                cells.append(f"${float(values.mean()):.{precision}f} \\pm {float(values.var(ddof=1)):.{precision}f}$")
             else:
                 cells.append(r"$\mbox{--}$")
         rows.append(cells)

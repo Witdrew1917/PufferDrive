@@ -12,3 +12,15 @@ import numpy
 
 if not hasattr(numpy, "bool8"):
     numpy.bool8 = numpy.bool_
+
+# Python >= 3.14 argparse validates help with `'%' in help`; hydra-core 1.3 passes a non-str LazyCompletionHelp.
+import argparse
+
+if hasattr(argparse.ArgumentParser, "_check_help"):
+    _check_help = argparse.ArgumentParser._check_help
+
+    def _check_str_help(self, action):
+        if isinstance(action.help, str):
+            _check_help(self, action)
+
+    argparse.ArgumentParser._check_help = _check_str_help

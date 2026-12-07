@@ -89,7 +89,11 @@ parquet, `runner_report.parquet`), plus a `summary.json` with the final score ro
 than scoring them 0.
 
 View a finished run in nuBoard (only the maps are needed):
-`python scripts/eval_nuplan.py --nuboard <out-dir> [--port 5006]`.
+`python scripts/eval_nuplan.py --nuboard <out-dir> [--port 5006] [--split-dir <dir with the .db files>]`.
+The run directory can be copied to another machine, e.g. your laptop. The logs store the cluster's map and DB paths,
+so `--nuboard` replaces them with `$NUPLAN_MAPS_ROOT` and any `.db` files it finds locally (`--split-dir`, or all of
+`$NUPLAN_DATA_ROOT/nuplan-v1.1/splits/*`). A log without a local `.db` is still played back, but nuBoard can't show
+its expert trajectory, mission goal, route or traffic lights (`pufferlib/ocean/cosim/nuplan/nuboard.py`).
 
 ## Deviations and approximations
 

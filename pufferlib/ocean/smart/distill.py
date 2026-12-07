@@ -45,6 +45,18 @@ def wrap_angle(a: Tensor) -> Tensor:
     return (a + torch.pi) % (2 * torch.pi) - torch.pi
 
 
+def relative_pose(xy: Tensor, heading: Tensor, target_xy: Tensor, target_heading: Tensor) -> Tensor:
+    """[..., 3] (dx, dy, dyaw) taking pose (xy [..., 2], heading [...]) to the target pose, in the pose's frame.
+
+    This is the inverse of the ``delta_local`` update in drive.h (xy += R(heading) (dx, dy), heading += dyaw).
+    """
+    d = target_xy - xy
+    cos, sin = heading.cos(), heading.sin()
+    dx = cos * d[..., 0] + sin * d[..., 1]
+    dy = -sin * d[..., 0] + cos * d[..., 1]
+    return torch.stack([dx, dy, wrap_angle(target_heading - heading)], dim=-1)
+
+
 def token_substep_deltas(token_traj_all: Tensor) -> Tensor:
     """[n_token, 6, 4, 2] token contours -> [n_token, 5, 3] (dx, dy, dyaw) per 10 Hz sub-step.
 
@@ -52,13 +64,7 @@ def token_substep_deltas(token_traj_all: Tensor) -> Tensor:
     ``delta_local`` dynamics in drive.h (x forward, y left, heading += dyaw).
     """
     center, heading = contour_to_pose(token_traj_all)  # [n_token, 6, 2], [n_token, 6]
-    d = center[:, 1:] - center[:, :-1]
-    h = heading[:, :-1]
-    cos, sin = h.cos(), h.sin()
-    dx = cos * d[..., 0] + sin * d[..., 1]
-    dy = -sin * d[..., 0] + cos * d[..., 1]
-    dyaw = wrap_angle(heading[:, 1:] - heading[:, :-1])
-    return torch.stack([dx, dy, dyaw], dim=-1)
+    return relative_pose(center[:, :-1], heading[:, :-1], center[:, 1:], heading[:, 1:])
 
 
 def two_hot(values: Tensor, bin_min: float, bin_max: float, num_bins: int) -> Tensor:
@@ -72,6 +78,12 @@ def two_hot(values: Tensor, bin_min: float, bin_max: float, num_bins: int) -> Te
     out.scatter_(-1, lo.unsqueeze(-1), (1 - w_hi).unsqueeze(-1))
     out.scatter_add_(-1, (lo + 1).unsqueeze(-1), w_hi.unsqueeze(-1))
     return out
+
+
+def nearest_bin(values: Tensor, bin_min: float, bin_max: float, num_bins: int) -> Tensor:
+    """Hard counterpart of :func:`two_hot`: index of the nearest bin (out-of-range values clip to the edges)."""
+    step = (bin_max - bin_min) / (num_bins - 1)
+    return ((values - bin_min) / step).round().clamp(0, num_bins - 1).long()
 
 
 def delta_local_bins() -> list[tuple[float, float, int]]:
@@ -92,6 +104,12 @@ def build_bin_tables(
     """Per-head [n_token, num_bins] tables mapping a token to its sub-step action distribution."""
     deltas = token_substep_deltas(token_traj_all)[:, substep]  # [n_token, 3]
     return [two_hot(deltas[:, i], lo, hi, n) for i, (lo, hi, n) in enumerate(bins)]
+
+
+def token_bin_indices(token_traj_all: Tensor, bins: Sequence[tuple[float, float, int]]) -> Tensor:
+    """[n_token, 5, 3] nearest ``delta_local`` bin of every sub-step of every token (hard version of the tables)."""
+    deltas = token_substep_deltas(token_traj_all)
+    return torch.stack([nearest_bin(deltas[..., i], *b) for i, b in enumerate(bins)], dim=-1)
 
 
 def soft_labels(topk_idx: Tensor, topk_logits: Tensor, tables: Sequence[Tensor], tau: float = 1.0) -> list[Tensor]:
@@ -128,33 +146,55 @@ DEFAULT_DECODER = {
 }
 
 
+def require_smart_deps() -> None:
+    """Raise a helpful error if the optional SMART dependencies (``pufferlib[smart]``) are missing."""
+    import importlib.util
+
+    missing = [m for m in ("torch_geometric", "omegaconf") if importlib.util.find_spec(m) is None]
+    if missing:
+        raise ImportError(
+            f"SMART requires {', '.join(missing)}: pip install torch_geometric omegaconf (or pip install -e '.[smart]')"
+        )
+
+
+def smart_model_config(hyper_parameters: dict | None = None):
+    """SMART ``model_config`` namespace (token_processor, decoder) from catk Lightning ``hyper_parameters``.
+
+    Missing values fall back to ``DEFAULT_TOKEN_PROCESSOR`` / ``DEFAULT_DECODER``.
+    """
+    from types import SimpleNamespace
+
+    decoder_cfg, tp_cfg = dict(DEFAULT_DECODER), dict(DEFAULT_TOKEN_PROCESSOR)
+    hp = (hyper_parameters or {}).get("model_config")
+    if hp is not None:
+        decoder_cfg.update({k: hp["decoder"][k] for k in DEFAULT_DECODER if k in hp["decoder"]})
+        for k in ("map_token_file", "agent_token_file"):
+            tp_cfg[k] = hp["token_processor"].get(k, tp_cfg[k])
+    tp_cfg["map_token_sampling"] = SimpleNamespace(**tp_cfg["map_token_sampling"])
+    tp_cfg["agent_token_sampling"] = SimpleNamespace(**tp_cfg["agent_token_sampling"])
+    return SimpleNamespace(token_processor=tp_cfg, decoder=decoder_cfg)
+
+
+def encoder_state_dict(state_dict: dict) -> dict:
+    """The SMART decoder weights (``encoder.*``) of a catk Lightning ``state_dict``, without the prefix."""
+    return {k[len("encoder.") :]: v for k, v in state_dict.items() if k.startswith("encoder.")}
+
+
 def load_smart_teacher(checkpoint_path: str | None, device="cpu"):
     """Build the SMART teacher (``pufferlib.ocean.torch.SMART``) and load a catk Lightning checkpoint.
 
     The decoder config is read from the checkpoint hyper-parameters when present. Token-processor
     buffers are non-persistent and rebuilt from the vendored vocab pickles.
     """
-    from types import SimpleNamespace
-
+    require_smart_deps()
     from pufferlib.ocean.torch import SMART
 
-    decoder_cfg, tp_cfg, state_dict = dict(DEFAULT_DECODER), dict(DEFAULT_TOKEN_PROCESSOR), None
+    ckpt = None
     if checkpoint_path is not None:
         ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-        hp = ckpt.get("hyper_parameters", {}).get("model_config")
-        if hp is not None:
-            decoder_cfg.update({k: hp["decoder"][k] for k in DEFAULT_DECODER if k in hp["decoder"]})
-            for k in ("map_token_file", "agent_token_file"):
-                tp_cfg[k] = hp["token_processor"].get(k, tp_cfg[k])
-        state_dict = ckpt.get("state_dict", ckpt)
-
-    tp_cfg["map_token_sampling"] = SimpleNamespace(**tp_cfg["map_token_sampling"])
-    tp_cfg["agent_token_sampling"] = SimpleNamespace(**tp_cfg["agent_token_sampling"])
-    model = SMART(SimpleNamespace(token_processor=tp_cfg, decoder=decoder_cfg))
-
-    if state_dict is not None:
-        enc = {k[len("encoder.") :]: v for k, v in state_dict.items() if k.startswith("encoder.")}
-        model.encoder.load_state_dict(enc, strict=True)
+    model = SMART(model_config=smart_model_config((ckpt or {}).get("hyper_parameters")))
+    if ckpt is not None:
+        model.encoder.load_state_dict(encoder_state_dict(ckpt.get("state_dict", ckpt)), strict=True)
 
     model.eval().to(device)
     for p in model.parameters():
@@ -167,6 +207,45 @@ def load_smart_teacher(checkpoint_path: str | None, device="cpu"):
 # ---------------------------------------------------------------------------
 
 _AGENT_TIME_KEYS = ("valid_mask", "position", "heading", "velocity")
+AGENT_KEYS = ("valid_mask", "role", "id", "type", "position", "heading", "velocity", "shape")
+
+
+def subset_agents(scenario: dict, keep: Tensor) -> dict:
+    """Copy of a catk scenario restricted to the agents in boolean mask ``keep``."""
+    out = {k: v for k, v in scenario.items() if k != "agent"}
+    agent = dict(scenario["agent"])
+    for k in AGENT_KEYS:
+        agent[k] = agent[k][keep].clone()
+    agent["num_nodes"] = int(keep.sum())
+    out["agent"] = agent
+    return out
+
+
+def match_scene(scenario: dict, sim_ids) -> tuple[dict | None, list[int]]:
+    """Reduce ``scenario`` to the simulator's controlled agents (by Waymo object id).
+
+    Returns (scene or None if no agent matches, simulator ids missing from the catk scenario).
+    """
+    catk_ids = scenario["agent"]["id"].tolist()
+    present = set(catk_ids) & {int(i) for i in sim_ids}
+    missing = [int(i) for i in sim_ids if int(i) not in present]
+    if not present:
+        return None, missing
+    keep = torch.tensor([i in present for i in catk_ids])
+    return subset_agents(scenario, keep), missing
+
+
+@torch.no_grad()
+def teacher_forward(teacher, scenarios: Sequence[dict], device="cpu"):
+    """One batched teacher-forced SMART pass over catk scenarios (whose time tensors must be clones: the
+    tokenizer edits them in place). Returns (batch, tokenized_agent, logits [n_agent_total, n_grid, n_token]);
+    agents of scenario i are rows ``batch["agent"].ptr[i]:ptr[i+1]``."""
+    from torch_geometric.data import Batch, HeteroData
+
+    batch = Batch.from_data_list([HeteroData(s) for s in scenarios]).to(device)
+    tokenized_map, tokenized_agent = teacher.token_processor(batch)
+    pred = teacher.encoder(tokenized_map, tokenized_agent)
+    return batch, tokenized_agent, pred["next_token_logits_all"]
 
 
 def load_catk_scenario(path: str) -> dict:
@@ -324,8 +403,6 @@ def label_scenarios(
         soft_valid  [91]    bool      label is usable (token history valid and t >= t_min)
         sdc_id      int               Waymo object id of the SDC
     """
-    from torch_geometric.data import Batch, HeteroData
-
     n = len(scenarios)
     sdc_rows = [int(torch.where(s["agent"]["role"][:, 0])[0][0]) for s in scenarios]
     out = [
@@ -340,10 +417,9 @@ def label_scenarios(
     ]
 
     for phase in range(SHIFT):
-        batch = Batch.from_data_list([HeteroData(make_phase_shifted(s, phase)) for s in scenarios]).to(device)
-        tokenized_map, tokenized_agent = teacher.token_processor(batch)
-        pred = teacher.encoder(tokenized_map, tokenized_agent)
-        logits = pred["next_token_logits_all"]  # [n_agent_total, n_grid, n_token]
+        batch, tokenized_agent, logits = teacher_forward(
+            teacher, [make_phase_shifted(s, phase) for s in scenarios], device
+        )
         valid = tokenized_agent["valid_mask"]  # [n_agent_total, n_grid]
 
         ptr = batch["agent"].ptr

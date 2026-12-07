@@ -39,6 +39,7 @@ import pandas as pd
 import torch
 
 from pufferlib.ocean.benchmark.evaluator import WOSACEvaluator
+from pufferlib.ocean.smart.distill import match_scene
 from pufferlib.pufferl import load_config, load_env
 
 
@@ -64,29 +65,6 @@ GROUP_METRICS = {
     ],
     "map_based_metrics": ["likelihood_distance_to_road_edge", "likelihood_offroad_indication"],
 }
-_AGENT_KEYS = ("valid_mask", "role", "id", "type", "position", "heading", "velocity", "shape")
-
-
-def subset_agents(scenario: dict, keep: torch.Tensor) -> dict:
-    """Copy of a catk scenario restricted to the agents in boolean mask ``keep``."""
-    out = {k: v for k, v in scenario.items() if k != "agent"}
-    agent = dict(scenario["agent"])
-    for k in _AGENT_KEYS:
-        agent[k] = agent[k][keep].clone()
-    agent["num_nodes"] = int(keep.sum())
-    out["agent"] = agent
-    return out
-
-
-def match_scene(scenario: dict, sim_ids) -> tuple[dict | None, list[int]]:
-    """Reduce ``scenario`` to the simulator's controlled agents. Returns (scene or None, missing ids)."""
-    catk_ids = scenario["agent"]["id"].tolist()
-    present = set(catk_ids) & {int(i) for i in sim_ids}
-    missing = [int(i) for i in sim_ids if int(i) not in present]
-    if not present:
-        return None, missing
-    keep = torch.tensor([i in present for i in catk_ids])
-    return subset_agents(scenario, keep), missing
 
 
 @torch.no_grad()

@@ -16,7 +16,7 @@ import argparse
 import os
 import wandb
 import torch
-import torch.nn as nn
+from torch import nn, Tensor
 import torch.nn.functional as F
 from torch.optim import Adam
 from torch.utils.data import DataLoader, TensorDataset
@@ -29,10 +29,11 @@ from pufferlib.pufferl import load_config, load_env
 from pufferlib.ocean.drive import binding
 import pufferlib
 import pufferlib.models
+from pufferlib.ocean.smart.utils import cal_polygon_contour, transform_to_global
 
 CHECKPOINT_PATH = "models/anchors"
 os.makedirs(CHECKPOINT_PATH, exist_ok=True)
-NUM_MAPS = 12000
+NUM_MAPS = 229
 MAP_DIR = "resources/drive/binaries/training"
 
 # Defined in drive.h
@@ -48,6 +49,13 @@ DY_STEP = 2 * MAX_DY / (NUM_DY - 1)
 YAW_STEP = 2 * MAX_DYAW / (NUM_YAW - 1)
 
 HEAD_STEP_SIZES = {"dx": DX_STEP, "dy": DY_STEP, "dyaw": YAW_STEP}
+
+# Kinematic constraints of the delta_local model (drive.h, not exported by binding)
+A_LONG_MAX = 8.0
+MAX_STEER = 0.7
+DX_VALUES = -MAX_DX + DX_STEP * torch.arange(NUM_DX)
+DY_VALUES = -MAX_DY + DY_STEP * torch.arange(NUM_DY)
+YAW_VALUES = -MAX_DYAW + YAW_STEP * torch.arange(NUM_YAW)
 
 # ---------------------------------------------------------------------------
 # Multi-run config
@@ -168,6 +176,8 @@ class BCPolicy(nn.Module):
         return {f"entropy_head_{i}": d.entropy().mean().item() for i, d in enumerate(dists)}
 
 
+
+
 # ---------------------------------------------------------------------------
 # Checkpoint helpers
 # ---------------------------------------------------------------------------
@@ -263,6 +273,121 @@ def load_bc_policy(
         print(f"Loaded BC policy from {checkpoint_path} (legacy checkpoint, no metrics)")
 
     return policy, metrics
+
+
+def wrap_angle(a: Tensor) -> Tensor:
+    return torch.atan2(torch.sin(a), torch.cos(a))
+
+
+def nearest_bin(x: Tensor, values: Tensor) -> Tensor:
+    return (x[:, None] - values[None]).abs().argmin(-1)
+
+
+def apply_delta_local(dx, dy, dyaw, prev_dx, dt):
+    """Mirror of the DELTA_LOCAL kinematic constraints in drive.h. dx/dy/dyaw: [A, K], prev_dx: [A]."""
+    prev_speed = (prev_dx / dt)[:, None]
+    speed = torch.clamp(dx / dt, prev_speed - A_LONG_MAX * dt, prev_speed + A_LONG_MAX * dt)
+    dx = speed * dt
+    max_dy = dx.abs() * np.tan(MAX_STEER)
+    dy = torch.clamp(dy, -max_dy, max_dy)
+    return dx, dy, wrap_angle(dyaw)
+
+
+def joint_topk(logits, per_head_k, top_k):
+    """Top-K of the joint (dx, dy, dyaw) distribution of independent heads -> actions [A, K, 3], log-probs [A, K]."""
+    (v0, i0), (v1, i1), (v2, i2) = (F.log_softmax(l, -1).topk(per_head_k, -1) for l in logits)
+    joint = v0[:, :, None, None] + v1[:, None, :, None] + v2[:, None, None, :]
+    joint_lp, flat = joint.flatten(1).topk(top_k, -1)
+    k = per_head_k
+    actions = torch.stack(
+        [i0.gather(1, flat // (k * k)), i1.gather(1, (flat // k) % k), i2.gather(1, flat % k)], dim=-1
+    )
+    return actions, joint_lp
+
+
+@torch.no_grad()
+def sample_bc_rollout(puffer_env, policy, device, top_k=32, per_head_k=8, temp=1e-5, max_dev=None):
+    """CAT-K roll-in: at each step execute, among the policy's top-K joint actions, the one whose next pose is
+    closest to the GT next pose. Every visited state is labelled with the recovery action (rollout pose t -> GT
+    pose t+1). Assumes control_sdc_only, i.e. GT is valid for the whole episode.
+
+    Returns:
+        obs [N, num_obs], labels [N, 3] (dx, dy, dyaw bins), mask [N]
+    """
+    driver = puffer_env.driver_env
+    assert puffer_env.num_agents == driver.num_agents, "CAT-K rollout needs a single sub-env (vec num_envs=1)"
+    dt = driver.dt
+    obs, _ = puffer_env.reset()
+
+    # GT of the scenarios that are actually loaded, aligned with agent slots (assumes init_steps == 0)
+    gt = driver.get_ground_truth_trajectories()
+    assert gt["valid"].all(), "CAT-K rollout expects fully valid (SDC) GT trajectories"
+    gt_xy = torch.from_numpy(np.stack([gt["x"][:, 0], gt["y"][:, 0]], -1)).to(device)  # [A, T, 2]
+    gt_head = torch.from_numpy(gt["heading"][:, 0]).to(device)  # [A, T]
+    n_agents, sim_steps = gt_head.shape
+    agent_idx = torch.arange(n_agents, device=device)
+
+    state = driver.get_global_agent_state()
+    agent_size = torch.from_numpy(np.stack([state["width"], state["length"]], -1)).to(device)[:, None]  # [A, 1, 2]
+    dx_vals, dy_vals, yaw_vals = (v.to(device) for v in (DX_VALUES, DY_VALUES, YAW_VALUES))
+
+    # drive.h initialises prev_action_dx from the initial speed; approximate it from the GT
+    d0 = gt_xy[:, 1] - gt_xy[:, 0]
+    prev_action_dx = d0[:, 0] * gt_head[:, 0].cos() + d0[:, 1] * gt_head[:, 0].sin()
+
+    alive = torch.ones(n_agents, dtype=torch.bool, device=device)
+    obs_buf, label_buf, mask_buf = [], [], []
+    for time_idx in range(sim_steps - 1):
+        state = driver.get_global_agent_state()
+        pos_now = torch.from_numpy(np.stack([state["x"], state["y"]], -1)).to(device)
+        head_now = torch.from_numpy(state["heading"]).to(device)
+        cos_h, sin_h = head_now.cos(), head_now.sin()
+        ob_tensor = torch.tensor(obs, dtype=torch.float32, device=device)  # copy: env reuses its obs buffer
+
+        # Recovery label: GT pose at t+1 expressed in the rollout frame at t
+        rel = gt_xy[:, time_idx + 1] - pos_now
+        tgt_dx = cos_h * rel[:, 0] + sin_h * rel[:, 1]
+        tgt_dy = -sin_h * rel[:, 0] + cos_h * rel[:, 1]
+        tgt_dyaw = wrap_angle(gt_head[:, time_idx + 1] - head_now)
+        label = torch.stack(
+            [nearest_bin(tgt_dx, dx_vals), nearest_bin(tgt_dy, dy_vals), nearest_bin(tgt_dyaw, yaw_vals)], -1
+        )
+        mask = alive.clone()
+        if max_dev is not None:
+            mask &= (pos_now - gt_xy[:, time_idx]).norm(dim=-1) < max_dev
+        obs_buf.append(ob_tensor)
+        label_buf.append(label)
+        mask_buf.append(mask)
+
+        # Candidate next poses for the policy's joint top-K, under the simulator's constraints
+        actions_top_k, _ = joint_topk(policy.get_action_dist_logits(ob_tensor), per_head_k, top_k)
+        dx, dy, head_local = apply_delta_local(
+            dx_vals[actions_top_k[..., 0]],
+            dy_vals[actions_top_k[..., 1]],
+            yaw_vals[actions_top_k[..., 2]],
+            prev_action_dx,
+            dt,
+        )
+        global_dx = cos_h[:, None] * dx - sin_h[:, None] * dy
+        global_dy = sin_h[:, None] * dx + cos_h[:, None] * dy
+        next_xy = pos_now[:, None] + torch.stack([global_dx, global_dy], -1)  # [A, K, 2]
+        next_head = wrap_angle(head_now[:, None] + head_local)  # [A, K]
+
+        # Closest among top-K (temp -> 0 makes this deterministic)
+        cand_contour = cal_polygon_contour(next_xy, next_head, agent_size)  # [A, K, 4, 2]
+        gt_contour = cal_polygon_contour(gt_xy[:, time_idx + 1, None], gt_head[:, time_idx + 1, None], agent_size)
+        dist = torch.norm(cand_contour - gt_contour, dim=-1).mean(-1)  # [A, K]
+        samples = Categorical(logits=-dist / temp).sample()  # [A] in K
+
+        prev_action_dx = dx[agent_idx, samples]
+        action_np = actions_top_k[agent_idx, samples].cpu().numpy().astype(np.int32)
+        obs, _, terminals, truncations, _ = puffer_env.step(action_np)
+
+        # Agents that terminated are reset by the env; their later states are not part of this rollout
+        done = np.asarray(terminals, dtype=bool) | np.asarray(truncations, dtype=bool)
+        alive &= ~torch.from_numpy(done).to(device)
+
+    return torch.cat(obs_buf), torch.cat(label_buf), torch.cat(mask_buf)
 
 
 # ---------------------------------------------------------------------------
@@ -652,6 +777,245 @@ def record_rollout_video(policy, dynamics_model, device, video_dir="bc_eval_vide
     print(f"Logged {logged} videos across {num_maps} maps")
 
 
+def finetune(
+    dynamics_model: str,
+    ckpt_path: str,
+    map_dir: str = None,
+    num_maps_override: int = None,
+):
+    output_sizes = get_output_sizes(dynamics_model)
+    run = wandb.init(
+        project="delta_bc_corl_26",
+        tags=["bc_policy", dynamics_model] + (["finetune"]),
+        config={**TRAIN_DEFAULTS, "dynamics_model": dynamics_model, "output_sizes": output_sizes},
+    )
+    # Apply CLI overrides to wandb config
+    if num_maps_override is not None:
+        wandb.config.update({"num_maps": num_maps_override}, allow_val_change=True)
+    if map_dir is not None:
+        wandb.config.update({"map_dir": map_dir}, allow_val_change=True)
+
+    config = wandb.config
+
+    lr = config.learning_rate
+    hidden_size = config.hidden_size
+    batch_size = config.batch_size
+    resample_every = config.resample_every_n_epochs
+    epochs = config.epochs
+    num_maps = config.num_maps
+    eval_frequency = config.eval_frequency
+    val_patience = config.val_patience
+
+    print(
+        f"dynamics={dynamics_model}  lr={lr}  hidden={hidden_size}  num_maps={num_maps}  "
+        f"batch={batch_size}  resample_every={resample_every}  val_patience={val_patience}"
+    )
+
+    # Train env
+    args = build_env_args(dynamics_model, num_maps=num_maps)
+    # Rollouts read global state from driver_env only, and maps must not swap mid-rollout
+    args["vec"].update(num_envs=1, num_workers=1, batch_size=1)
+    args["env"]["resample_frequency"] = 0
+    if hasattr(config, "map_dir") and config.map_dir is not None:
+        args["env"]["map_dir"] = config.map_dir
+
+    effective_map_dir = args["env"]["map_dir"]
+    run.name = f"{dynamics_model}_{os.path.basename(effective_map_dir)}_{num_maps}maps"
+    checkpoint_path = f"{CHECKPOINT_PATH}/bc_{dynamics_model}_{num_maps}maps_{run.id}.pt"
+    checkpoint_save_frequency = 250
+
+    env = load_env("puffer_drive", args)
+    driver_env = env.driver_env
+
+    # Validation env: same config but uses a held-out set of maps
+    val_args = build_env_args(dynamics_model, num_maps=229)
+    val_args["env"]["map_dir"] = "resources/drive/binaries/validation"
+    val_env = load_env("puffer_drive", val_args)
+    val_driver_env = val_env.driver_env
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Device: {device}")
+
+    # load ckpt
+    policy = BCPolicy(
+        obs_dim=driver_env.num_obs,
+        input_size=config.input_size,
+        max_partner_objects=driver_env.max_partner_objects,
+        partner_features=driver_env.partner_features,
+        max_road_objects=driver_env.max_road_objects,
+        road_features=driver_env.road_features,
+        ego_dim=driver_env.ego_features,
+        hidden_size=config.hidden_size,
+        output_sizes=output_sizes,
+    ).to(device)
+
+    with torch.serialization.safe_globals([np.core.multiarray.scalar]):
+        raw = torch.load(ckpt_path, map_location=device, weights_only=True)
+    if isinstance(raw, dict) and "model_state_dict" in raw:
+        # New format
+        policy.load_state_dict(raw["model_state_dict"])
+        metrics = raw.get("metrics", {})
+    else:
+        # Legacy format: raw is the state_dict itself
+        policy.load_state_dict(raw)
+        metrics = {}
+
+    param_count = sum(p.numel() for p in policy.parameters())
+    print(f"Parameters: {param_count:,}")
+    wandb.log({"model/param_count": param_count})
+
+    optimizer = Adam(policy.parameters(), lr=lr)
+
+    # Train data is generated by CAT-K closed-loop rollouts each epoch.
+    # Validation data: expert (obs, action) pairs, as in BC training
+    val_dataset = load_data(val_driver_env, None)
+    val_dataloader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
+
+    best_avg_loss = float("inf")
+    global_step = 0
+
+    # Metrics tracked for the final checkpoint
+    last_train_accuracy = float("nan")
+    last_train_loss = float("nan")
+    last_val_accuracy = float("nan")
+    last_val_loss = float("nan")
+
+    # Early stopping state (tracked in units of eval checks, not epochs)
+    best_val_loss = float("inf")
+    val_patience_counter = 0
+    stop_training = False
+
+    for epoch in range(epochs):
+        if epoch > 0 and epoch % resample_every == 0:
+            driver_env.resample_maps()
+
+        cl_obs, cl_labels, cl_mask = sample_bc_rollout(env, policy, device)
+        dataloader = DataLoader(
+            TensorDataset(cl_obs[cl_mask], cl_labels[cl_mask]), batch_size=batch_size, shuffle=True
+        )
+        wandb.log({"closed_loop/num_samples": int(cl_mask.sum()), "closed_loop/valid_frac": cl_mask.float().mean().item()})
+
+        epoch_losses = []
+        for batch_obs, batch_actions in dataloader:
+            loss = -policy._log_prob(batch_obs, batch_actions)
+            entropy = policy._entropy(batch_obs)
+
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+
+            epoch_losses.append(loss.item())
+
+            # Log statistics
+            wandb.log(
+                {
+                    f"train/{k}": v
+                    for k, v in {
+                        "loss": loss.item(),
+                        "epoch": epoch,
+                        "global_step": global_step,
+                        **(entropy if isinstance(entropy, dict) else {"entropy": entropy}),
+                    }.items()
+                }
+            )
+
+            global_step += 1
+
+        avg_loss = np.mean(epoch_losses)
+        last_train_loss = avg_loss
+
+        if avg_loss < best_avg_loss:
+            best_avg_loss = avg_loss
+
+        wandb.log({"train/avg_loss": avg_loss, "train/best_avg_loss": best_avg_loss})
+
+        # ------------------------------------------------------------------
+        # Validation + patience-based early stopping
+        # ------------------------------------------------------------------
+        if epoch % eval_frequency == 0 or stop_training:
+            val_metrics = evaluate(policy, val_dataloader, device)
+            last_val_loss = val_metrics["loss"]
+            last_val_accuracy = val_metrics["accuracy"]
+
+            if last_val_loss < best_val_loss:
+                best_val_loss = last_val_loss
+                val_patience_counter = 0
+            else:
+                val_patience_counter += 1
+
+            wandb.log(
+                {
+                    **{"val/" + k: v for k, v in val_metrics.items()},
+                    "early_stopping/patience_counter": val_patience_counter,
+                    "early_stopping/best_val_loss": best_val_loss,
+                }
+            )
+            print(
+                f"  val: loss={last_val_loss:.4f}  acc={last_val_accuracy:.4f}  "
+                f"patience={val_patience_counter}/{val_patience}"
+            )
+
+            if val_patience_counter >= val_patience:
+                print(
+                    f"Early stopping at epoch {epoch + 1}: val loss has not improved for "
+                    f"{val_patience} consecutive eval checks (best val loss={best_val_loss:.4f})"
+                )
+                stop_training = True
+
+        print(f"Epoch {epoch + 1}/{epochs}: loss={avg_loss:.4f}  best={best_avg_loss:.4f}")
+
+        # Periodic checkpoint save (overwrites previous)
+        if (epoch + 1) % checkpoint_save_frequency == 0:
+            periodic_metrics = {
+                "num_maps": num_maps,
+                "val_accuracy": last_val_accuracy,
+                "train_accuracy": last_train_accuracy,
+                "train_loss": last_train_loss,
+                "val_loss": last_val_loss,
+                "epoch": epoch + 1,
+            }
+            save_checkpoint(checkpoint_path, policy, periodic_metrics)
+            print(f"  [checkpoint] saved at epoch {epoch + 1} -> {checkpoint_path}")
+
+        if stop_training:
+            break
+
+        # Hard floor on train loss (original safety-net criterion)
+        if avg_loss < 0.001:
+            print(f"Early stopping at epoch {epoch + 1}: train loss below threshold")
+            break
+
+    # Final validation pass so saved metrics always reflect the last weights
+    final_val_metrics = evaluate(policy, val_dataloader, device)
+    last_val_loss = final_val_metrics["loss"]
+    last_val_accuracy = final_val_metrics["accuracy"]
+
+    # ------------------------------------------------------------------
+    # Save checkpoint: weights + performance metrics
+    # ------------------------------------------------------------------
+    checkpoint_metrics = {
+        "num_maps": num_maps,
+        "val_accuracy": last_val_accuracy,
+        "train_loss": last_train_loss,
+        "val_loss": last_val_loss,
+    }
+
+    save_checkpoint(checkpoint_path, policy, checkpoint_metrics)
+    wandb.save(checkpoint_path, base_path=".")
+    print(
+        f"Saved final checkpoint: {checkpoint_path}\n"
+        f"  num_maps={num_maps}  val_acc={last_val_accuracy:.4f}  val_loss={last_val_loss:.4f}  "
+        f"  train_acc={last_train_accuracy:.4f}  train_loss={last_train_loss:.4f}"
+    )
+    wandb.summary["best_avg_loss"] = best_avg_loss
+    wandb.summary["best_val_loss"] = best_val_loss
+    wandb.summary.update({"checkpoint_metrics/" + k: v for k, v in checkpoint_metrics.items()})
+
+    env.close()
+    val_env.close()
+    wandb.finish()
+
+
 # ---------------------------------------------------------------------------
 # Core training loop (called by both single-run and sweep agent)
 # ---------------------------------------------------------------------------
@@ -723,7 +1087,7 @@ def train(
     driver_env = env.driver_env
 
     # Validation env: same config but uses a held-out set of maps
-    val_args = build_env_args(dynamics_model, num_maps=10000)
+    val_args = build_env_args(dynamics_model, num_maps=229)
     val_args["env"]["map_dir"] = "resources/drive/binaries/validation"
     val_env = load_env("puffer_drive", val_args)
     val_driver_env = val_env.driver_env

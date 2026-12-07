@@ -312,20 +312,92 @@ class Drive(nn.Module):
         return action, value
 
 class SMART(nn.Module):
-    """SMART (CAT-K) next-token model. See pufferlib.ocean.smart.distill.load_smart_teacher."""
+    """SMART (CAT-K) next-token model, usable as a PufferDrive policy (``--policy-name SMART --rnn-name None``).
 
-    def __init__(self, model_config) -> None:
+    As a policy it drives every controlled agent through the simulator's discrete ``delta_local`` action bins via
+    :class:`pufferlib.ocean.smart.sim_control.SMARTSimController`: ``forward_eval`` ignores the per-agent
+    observations, reads the global scene state from the driver env (SMART is a joint scene model) and returns
+    one-hot logits per action head, so sampling reproduces the adapter's bins exactly. It needs the catk cached
+    scenarios of the simulated maps (``smart_catk_dir`` and/or ``smart_mapping`` from
+    ``scripts/build_smart_labels.py``). ``--load-model-path`` takes a catk Lightning checkpoint. Eval only.
+    See also pufferlib.ocean.smart.distill.load_smart_teacher.
+    """
+
+    supports_recurrent = False
+
+    def __init__(
+        self,
+        env=None,
+        model_config=None,
+        smart_catk_dir=None,
+        smart_mapping=None,
+        smart_adapter="track",
+        smart_criterium="topk_prob",
+        smart_num_k=5,
+        smart_temp=1.0,
+        **kwargs,  # generic [policy] options (input_size, hidden_size) do not apply
+    ) -> None:
         super().__init__()
+        from pufferlib.ocean.smart import distill
+
+        distill.require_smart_deps()
+        self.env = env
+        self._smart_options = {
+            "catk_dir": smart_catk_dir,
+            "mapping": smart_mapping,
+            "adapter": smart_adapter,
+            "sampling": {"criterium": smart_criterium, "num_k": int(smart_num_k), "temp": float(smart_temp)},
+        }
+        self._controller = None
+        self._build(model_config or distill.smart_model_config())
+
+    def _build(self, model_config):
         # Imported lazily: SMART needs torch_geometric, which the other policies do not.
         from pufferlib.ocean.smart.modules.smart_decoder import SMARTDecoder
         from pufferlib.ocean.smart.tokens.token_processor import TokenProcessor
 
+        self.model_config = model_config
         self.token_processor = TokenProcessor(**model_config.token_processor)
-
         self.encoder = SMARTDecoder(**model_config.decoder, n_token_agent=self.token_processor.n_token_agent)
+        self._controller = None
 
     def forward(self, data):
         tokenized_map, tokenized_agent = self.token_processor(data)
         pred = self.encoder(tokenized_map, tokenized_agent)
 
         return pred
+
+    def load_state_dict(self, state_dict, strict=True, assign=False):
+        """Also accepts a catk Lightning checkpoint dict (``state_dict`` + ``hyper_parameters``)."""
+        if "state_dict" not in state_dict:
+            return super().load_state_dict(state_dict, strict=strict, assign=assign)
+        from pufferlib.ocean.smart import distill
+
+        device = next(self.parameters()).device
+        self._build(distill.smart_model_config(state_dict.get("hyper_parameters")))
+        self.to(device)
+        return self.encoder.load_state_dict(distill.encoder_state_dict(state_dict["state_dict"]), strict=strict)
+
+    @torch.no_grad()
+    def forward_eval(self, observations, state=None):
+        if self.env is None:
+            raise ValueError("SMART.forward_eval needs the driver env (construct it as SMART(env, ...))")
+        if self._controller is None:
+            from pufferlib.ocean.smart.sim_control import CatkSceneLoader, SMARTSimController
+
+            opts = self._smart_options
+            self.eval()
+            self._controller = SMARTSimController(
+                self,
+                sampling=opts["sampling"],
+                device=next(self.parameters()).device,
+                adapter=opts["adapter"],
+                scene_loader=CatkSceneLoader(opts["catk_dir"], opts["mapping"]),
+            )
+        actions = torch.from_numpy(self._controller.policy_actions(self.env)).to(observations.device).long()
+        logits = []
+        for h, (_, _, n_bins) in enumerate(self._controller.bins):
+            head = torch.full((actions.shape[0], n_bins), -1e9, device=observations.device)
+            head.scatter_(1, actions[:, h : h + 1], 0.0)
+            logits.append(head)
+        return tuple(logits), torch.zeros(actions.shape[0], 1, device=observations.device)
