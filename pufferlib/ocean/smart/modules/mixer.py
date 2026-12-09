@@ -34,11 +34,11 @@ class MixerBlock(nn.Module):
 
 class RoadAgentMixer(nn.Module):
 
-    def __init__(self, road_input_size: int, agent_input_size: int, hidden_size: int) -> None:
+    def __init__(self, road_input_size: int, road_input_dim: int, agent_input_size: int, agent_input_dim: int, hidden_size: int) -> None:
         super().__init__()
 
-        self.road_proj = pufferlib.pytorch.layer_init(nn.Linear(road_input_size, hidden_size))
-        self.agent_proj = pufferlib.pytorch.layer_init(nn.Linear(agent_input_size, hidden_size))
+        self.road_proj = pufferlib.pytorch.layer_init(nn.Linear(road_input_dim, hidden_size))
+        self.agent_proj = pufferlib.pytorch.layer_init(nn.Linear(agent_input_dim, hidden_size))
         self.road_agent_mixer_layer = MixerBlock(road_input_size + 1, hidden_size)
         self.agent_mixer_layer = MixerBlock(agent_input_size, hidden_size)
 

@@ -23,7 +23,7 @@ import wandb
 import torch
 from torch import nn, Tensor
 import torch.nn.functional as F
-from torch.optim import Adam
+from torch.optim import Adam, AdamW
 from torch.utils.data import DataLoader, TensorDataset
 from torch.distributions.categorical import Categorical
 import numpy as np
@@ -114,7 +114,11 @@ class BCMixerPolicy(nn.Module):
             nn.LayerNorm(input_size),
             pufferlib.pytorch.layer_init(nn.Linear(input_size, input_size)),
         )
-        self.road_agent_mixer = RoadAgentMixer(self.max_road_objects, self.max_road_objects, input_size)
+        self.road_agent_mixer = RoadAgentMixer(self.max_road_objects,
+                                               self.road_features,
+                                               self.max_road_objects,
+                                               self.partner_features,
+                                               input_size)
         self.shared_embedding = nn.Sequential(
             pufferlib.pytorch.layer_init(nn.Linear(2 * input_size, 512)),
             nn.ReLU(),
@@ -1201,7 +1205,7 @@ def train(
 
     # Validation env: same config but uses a held-out set of maps
     val_args = build_env_args(dynamics_model, num_maps=229)
-    val_args["env"]["map_dir"] = "resources/drive/binaries/validation"
+    val_args["env"]["map_dir"] = "/spicy/validation"
     val_env = load_env("puffer_drive", val_args)
     val_driver_env = val_env.driver_env
 
