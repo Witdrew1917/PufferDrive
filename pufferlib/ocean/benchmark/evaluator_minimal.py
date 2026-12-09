@@ -27,6 +27,8 @@ class StepRecorder:
         self.diag_names = NAVI_PID_DIAGNOSTIC_NAMES
         self.pid_slice = driver.pid_target_slice
         self.smearing = float(driver.pid_anchor_smearing)
+        self.pid_masked_heads = (0,) if getattr(driver, "pid_mask_long_actions", False) else ()
+        self.bc_masked_heads = (1, 2) if getattr(driver, "bc_mask_lat_actions", False) else ()
         self.adaptive = bool(train_config.get("adaptive_weight_reg", False)) and driver.extra_value_components == 3
         self.adv_adaptive = bool(train_config.get("adv_adaptive_weight_reg", False)) and bc_anchor is not None
         joint = driver.reg_mode == RegMode.KL_JOINT_ANCHOR
@@ -78,12 +80,20 @@ class StepRecorder:
             safe_targets = targets.masked_fill(~pid_valid[:, None], 0)
             kl_pid = torch.zeros(n, device=obs.device)
             for h, lp in enumerate(log_p):
+                if h in self.pid_masked_heads:
+                    continue
                 q = F.one_hot(safe_targets[:, h], num_classes=lp.shape[-1]).float()
                 q = pufferlib.pytorch.smear_categorical_targets(q, self.smearing)
                 kl_pid += (torch.special.xlogy(q, q) - q * lp).sum(-1)  # KL(q_pid || p), as in training
             row["kl_pid"] = kl_pid.masked_fill(~pid_valid, float("nan"))
             pid_logprob = _pid_action_logprob(
-                targets, pid_valid, actions, [lp.shape[-1] for lp in log_p], self.smearing
+                targets,
+                pid_valid,
+                actions,
+                [lp.shape[-1] for lp in log_p],
+                self.smearing,
+                self.pid_masked_heads,
+                torch.stack([lp.gather(1, actions[:, h : h + 1]).squeeze(1) for h, lp in enumerate(log_p)], dim=-1),
             )
             row["pid_logratio"] = (pid_logprob - logprob).masked_fill(~pid_valid, float("nan"))
             row["pid_agree"] = (actions == targets).all(dim=-1) & pid_valid
@@ -103,6 +113,9 @@ class StepRecorder:
             kl_bc = torch.zeros(n, device=obs.device)
             bc_logprob = torch.zeros(n, device=obs.device)
             for h, lp in enumerate(log_p):
+                if h in self.bc_masked_heads:  # masked heads drop out of the KL and the log-ratio
+                    bc_logprob += lp.gather(1, actions[:, h : h + 1]).squeeze(1)
+                    continue
                 anchor_lp = torch.log_softmax(anchor_logits[h].float(), dim=-1)
                 kl_bc += F.kl_div(lp, anchor_lp, reduction="none", log_target=True).sum(-1)  # KL(anchor || p)
                 bc_logprob += anchor_lp.gather(1, actions[:, h : h + 1]).squeeze(1)

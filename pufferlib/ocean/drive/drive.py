@@ -121,7 +121,8 @@ class Drive(pufferlib.PufferEnv):
         reg_mode="None",
         anchor_cpt_path=None,
         pid_anchor_smearing=0.0,
-        pid_fully_smear_long_actions=0.0,
+        pid_mask_long_actions=False,
+        bc_mask_lat_actions=False,
         uses_memory=False,
         memory_size=0,
         fix_rewards=False,
@@ -154,11 +155,14 @@ class Drive(pufferlib.PufferEnv):
         extra_value_components=0,
         # Removed with the legacy .navi navigation; accepted and ignored so older checkpoint configs load.
         navigation_waypoint_spacing=None,
+        # Replaced by pid_mask_long_actions; accepted and ignored so older checkpoint configs load.
+        pid_fully_smear_long_actions=None,
     ):
         # env
         self.extra_value_components = extra_value_components
         self.pid_anchor_smearing = pid_anchor_smearing
-        self.pid_fully_smear_long_actions = pid_fully_smear_long_actions
+        self.pid_mask_long_actions = bool(pid_mask_long_actions)
+        self.bc_mask_lat_actions = bool(bc_mask_lat_actions)
         self.dt = dt
         self.render_mode = render_mode
         self.num_maps = num_maps
@@ -297,6 +301,10 @@ class Drive(pufferlib.PufferEnv):
                 raise ValueError(
                     "pid_anchor_smearing requires delta_local actions (joint action indices are not ordinal)"
                 )
+        if (self.pid_mask_long_actions or self.bc_mask_lat_actions) and (
+            action_type != "discrete" or dynamics_model != "delta_local"
+        ):
+            raise ValueError("pid_mask_long_actions and bc_mask_lat_actions require discrete delta_local actions")
         self.pid_target_slice = slice(-3, None) if self.record_pid_anchor else None
 
         self.num_obs = (

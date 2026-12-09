@@ -72,7 +72,8 @@ generated actions are visible in `env.actions` after `step()`.
 For PPO with discrete actions, set `reg_mode = kl_pid_anchor` to use the native PID as a
 checkpoint-free teacher. Three target slots travel with each rollout observation but are hidden from the policy:
 `(dx, dy, dyaw)` bins for `delta_local`, or the joint action index in the first slot (rest `0`) for `classic` and
-`jerk`. PPO still controls the car. `pid_anchor_smearing` and `kl_joint_anchor` require `delta_local`. When
+`jerk`. PPO still controls the car. `pid_anchor_smearing`, `kl_joint_anchor`, `pid_mask_long_actions` (drop `dx` from the
+PID KL) and `bc_mask_lat_actions` (drop `dy` and `dyaw` from the BC KL) require `delta_local`. When
 `fix_lambdas = True`, set `lambda_value` above zero to give the auxiliary loss weight; the default is zero.
 
 | Key | Default | Description |

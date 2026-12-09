@@ -76,12 +76,33 @@ def _adaptive_regularization_weights(logits, valid_pid_targets):
     return logits.masked_fill(~available, float("-inf")).softmax(dim=-1)
 
 
-def _pid_action_logprob(targets, valid_targets, actions, num_bins, smearing):
-    """log q_pid(a|s) of the stored actions, summed over action heads."""
+def _head_action_logprobs(logits, actions):
+    """Per-head log p(a_h|s) of the given actions, stacked as [B, num_heads]."""
+    actions = actions.reshape(-1, len(logits)).long()
+    return torch.stack(
+        [
+            torch.log_softmax(head.reshape(-1, head.shape[-1]).float(), dim=-1)
+            .gather(1, actions[:, h : h + 1])
+            .squeeze(1)
+            for h, head in enumerate(logits)
+        ],
+        dim=-1,
+    )
+
+
+def _pid_action_logprob(targets, valid_targets, actions, num_bins, smearing, masked_heads=(), policy_head_logprobs=None):
+    """log q_pid(a|s) of the stored actions, summed over action heads.
+
+    Masked heads carry no PID target, so they use the policy's own log-prob (policy_head_logprobs[:, h])
+    and drop out of the log-ratio against the policy.
+    """
     safe_targets = targets.masked_fill(~valid_targets[:, None], 0)
     actions = actions.reshape(targets.shape[0], -1).long()
     logq = torch.zeros(targets.shape[0], device=targets.device)
     for h, n in enumerate(num_bins):
+        if h in masked_heads:
+            logq += policy_head_logprobs[:, h]
+            continue
         q = F.one_hot(safe_targets[:, h], num_classes=n).float()
         q = pufferlib.pytorch.smear_categorical_targets(q, smearing)
         logq += q.gather(1, actions[:, h : h + 1]).squeeze(1).clamp_min(1e-8).log()
@@ -292,7 +313,9 @@ class PuffeRL:
         # We only do this for the driver env to save memory
         self.reg_mode = full_args["env"]["reg_mode"]
         self.pid_anchor_smearing = full_args["env"]["pid_anchor_smearing"]
-        self.pid_fully_smear_long_actions = full_args["env"]["pid_fully_smear_long_actions"]
+        # delta_local heads are (dx, dy, dyaw): mask dx from the PID KL and/or (dy, dyaw) from the BC KL
+        self.pid_masked_heads = (0,) if full_args["env"].get("pid_mask_long_actions", False) else ()
+        self.bc_masked_heads = (1, 2) if full_args["env"].get("bc_mask_lat_actions", False) else ()
         self.bc_anchor, self.data = self.vecenv.driver_env._init_regularization_strategy(device=config["device"])
         self.uses_pid_anchor = self.reg_mode in ("kl_pid_anchor", "kl_joint_anchor")
         self.uses_bc_anchor = self.reg_mode in ("kl_anchor", "kl_joint_anchor")
@@ -664,6 +687,8 @@ class PuffeRL:
                             mb_actions,
                             [head.shape[-1] for head in logits],
                             self.pid_anchor_smearing,
+                            self.pid_masked_heads,
+                            _head_action_logprobs(logits, mb_actions),
                         ) - mb_logprobs.reshape(-1)
 
             if self.adaptive_weight_reg:
@@ -709,9 +734,12 @@ class PuffeRL:
 
                 if self.adv_adaptive_weight_reg:
                     with torch.no_grad():
-                        _, bc_logprob, _ = pufferlib.pytorch.sample_logits(
-                            [l.float() for l in anchor_logits_list], action=mb_actions
-                        )
+                        # Masked heads use the policy's own log-prob so they drop out of the log-ratio
+                        bc_head_logprobs = _head_action_logprobs(anchor_logits_list, mb_actions)
+                        if self.bc_masked_heads:
+                            masked = list(self.bc_masked_heads)
+                            bc_head_logprobs[:, masked] = _head_action_logprobs(logits, mb_actions)[:, masked]
+                        bc_logprob = bc_head_logprobs.sum(-1)
                         adv_weights = _advantage_adaptive_regularization_weights(
                             adv,
                             bc_logprob - mb_logprobs.reshape(-1),
@@ -728,11 +756,11 @@ class PuffeRL:
                             (self.kl_pid_weight * valid_targets).sum() / valid_targets.sum().clamp_min(1)
                         ).item()
                 # Compute per-sample KL summed across all independent action heads
-                num_heads = len(anchor_logits_list)
+                bc_heads = [h for h in range(len(anchor_logits_list)) if h not in self.bc_masked_heads]
                 per_sample_kl = torch.zeros(anchor_obs.shape[0], device=device)
                 anchor_entropy_accum = 0.0
 
-                for h in range(num_heads):
+                for h in bc_heads:
                     with torch.no_grad():
                         anchor_lp = torch.log_softmax(anchor_logits_list[h], dim=-1)
                         anchor_entropy_accum += pufferlib.pytorch.entropy(anchor_lp).mean().item()
@@ -755,7 +783,7 @@ class PuffeRL:
                 )
 
                 with torch.no_grad():
-                    self.data["data/bc_anchor_entropy"] = anchor_entropy_accum / num_heads
+                    self.data["data/bc_anchor_entropy"] = anchor_entropy_accum / max(len(bc_heads), 1)
 
             if self.reg_mode == "log_prob_direct":
                 discrete_human_actions, continuous_human_actions, human_observations = (
@@ -801,13 +829,12 @@ class PuffeRL:
                 safe_targets = targets.masked_fill(~valid_targets[:, None], 0)  # -1 is not a valid index for one_hot
                 per_sample_kl = torch.zeros(targets.shape[0], device=targets.device)
                 per_sample_entropy = torch.zeros_like(per_sample_kl)
-                for h, head in enumerate(logits):
+                pid_heads = [h for h in range(len(logits)) if h not in self.pid_masked_heads]
+                for h in pid_heads:
+                    head = logits[h]
                     log_p = torch.log_softmax(head.reshape(-1, head.shape[-1]).float(), dim=-1)  # [B, n_bins_h]
                     q = F.one_hot(safe_targets[:, h], num_classes=head.shape[-1]).float()      # [B, n_bins_h]
-                    if h == 0 and self.pid_fully_smear_long_actions:
-                        q = torch.full_like(q, 1.0 / q.shape[-1])
-                    else:
-                        q = pufferlib.pytorch.smear_categorical_targets(q, self.pid_anchor_smearing)
+                    q = pufferlib.pytorch.smear_categorical_targets(q, self.pid_anchor_smearing)
                     q_log_q = torch.special.xlogy(q, q)
                     per_sample_entropy -= q_log_q.sum(-1)
                     per_sample_kl += (q_log_q - q * log_p).sum(-1)  # KL(q || p)
@@ -822,7 +849,7 @@ class PuffeRL:
                 reg_loss += (self.kl_pid_weight.flatten() * per_sample_kl * self.lambda_weight * self.sampled_lambdas.squeeze(-1)).sum() / target_count
                 if valid_targets.any():
                     self.data["data/pid_anchor_entropy"] = (
-                        per_sample_entropy[valid_targets].sum() / target_count / len(logits)
+                        per_sample_entropy[valid_targets].sum() / target_count / len(pid_heads)
                     ).item()
                 else:
                     self.data.pop("data/pid_anchor_entropy", None)
