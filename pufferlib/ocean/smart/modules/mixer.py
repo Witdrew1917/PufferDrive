@@ -11,7 +11,7 @@ class MixerBlock(nn.Module):
         self.mlp1 = nn.Sequential(
             pufferlib.pytorch.layer_init(nn.Linear(channel_size, channel_size)),
             nn.ReLU(),
-            nn.LayerNorm(hidden_size),
+            nn.LayerNorm(channel_size),
             pufferlib.pytorch.layer_init(nn.Linear(channel_size, channel_size)),
         )
 
@@ -45,12 +45,12 @@ class RoadAgentMixer(nn.Module):
     def forward(self, road: Tensor, agents: Tensor) -> Tensor:
         _, A, _ = agents.shape
 
-        road = self.road_proj(road)[:, None].expand(-1, A, -1, -1)
-        agents = self.agent_proj(agents)[:, :, None]
+        road = self.road_proj(road)[:, None]
+        agents = self.agent_proj(agents)
+        agents = self.agent_mixer_layer(agents)[:, 0:1] # remove all but one agent
 
-        agents = self.road_agent_mixer_layer(torch.cat([agents, road], dim=2))
-        agents = agents[:, :, 0] # remove road tokens
-        agents = self.agent_mixer_layer(agents)[:, 0] # remove all but one agent
+        agents = self.road_agent_mixer_layer(torch.cat([agents, road], dim=1))
+        agents = agents[:, 0] # remove road tokens
 
         return agents
 

@@ -115,7 +115,7 @@ class BCMixerPolicy(nn.Module):
             pufferlib.pytorch.layer_init(nn.Linear(input_size, input_size)),
         )
         self.road_agent_mixer = RoadAgentMixer(self.max_road_objects,
-                                               self.road_features,
+                                               self.road_features_after_onehot,
                                                self.max_road_objects,
                                                self.partner_features,
                                                input_size)
