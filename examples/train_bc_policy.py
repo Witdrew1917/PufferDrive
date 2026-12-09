@@ -116,7 +116,7 @@ class BCMixerPolicy(nn.Module):
         )
         self.road_agent_mixer = RoadAgentMixer(self.max_road_objects,
                                                self.road_features_after_onehot,
-                                               self.max_road_objects,
+                                               self.max_partner_objects,
                                                self.partner_features,
                                                input_size)
         self.shared_embedding = nn.Sequential(
