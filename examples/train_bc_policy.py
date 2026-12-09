@@ -18,6 +18,7 @@ Usage:
 
 import argparse
 import os
+from typing import Union
 import wandb
 import torch
 from torch import nn, Tensor
@@ -29,6 +30,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 import seaborn as sns
 
+from pufferlib.ocean.smart.modules.mixer import RoadAgentMixer
 from pufferlib.pufferl import load_config, load_env
 from pufferlib.ocean.drive import binding
 import pufferlib
@@ -37,8 +39,8 @@ from pufferlib.ocean.smart.utils import cal_polygon_contour, transform_to_global
 
 CHECKPOINT_PATH = "models/anchors"
 os.makedirs(CHECKPOINT_PATH, exist_ok=True)
-NUM_MAPS = 229
-MAP_DIR = "resources/drive/binaries/training"
+NUM_MAPS = 460000
+MAP_DIR = "/spicy/training"
 
 # Defined in drive.h
 NUM_DX = binding.NUM_DX_BINS
@@ -75,11 +77,100 @@ TRAIN_DEFAULTS = {
     "epochs": 5000,
     "num_maps": NUM_MAPS,
     "eval_frequency": 100,  # Validation dataset
-    "val_patience": 3,  # Stop if val loss doesn't improve for this many eval checks
+    "val_patience": 100,  # Stop if val loss doesn't improve for this many eval checks
+    "weight_decay": 1e-4,
 }
 
+class BCMixerPolicy(nn.Module):
+    """BC policy supporting both joint (single head) and independent (multi-head) action spaces."""
+    def __init__(
+        self,
+        obs_dim,
+        input_size,
+        max_partner_objects,
+        partner_features,
+        max_road_objects,
+        road_features,
+        ego_dim,
+        hidden_size,
+        output_sizes,
+    ):
+        super().__init__()
 
-class BCPolicy(nn.Module):
+        self.num_heads = len(output_sizes)
+        self.hidden_size = hidden_size
+        self.obs_dim = obs_dim
+
+        self.max_partner_objects = max_partner_objects
+        self.partner_features = partner_features
+        self.max_road_objects = max_road_objects
+        self.road_features = road_features
+        self.road_features_after_onehot = road_features + 6
+        self.ego_dim = ego_dim
+
+        self.ego_encoder = nn.Sequential(
+            pufferlib.pytorch.layer_init(nn.Linear(self.ego_dim, input_size)),
+            nn.ReLU(),
+            nn.LayerNorm(input_size),
+            pufferlib.pytorch.layer_init(nn.Linear(input_size, input_size)),
+        )
+        self.road_agent_mixer = RoadAgentMixer(self.max_road_objects, self.max_road_objects, input_size)
+        self.shared_embedding = nn.Sequential(
+            pufferlib.pytorch.layer_init(nn.Linear(2 * input_size, 512)),
+            nn.ReLU(),
+            pufferlib.pytorch.layer_init(nn.Linear(512, hidden_size)),
+        )
+
+        self.heads = nn.ModuleList([nn.Linear(hidden_size, s) for s in output_sizes])
+
+    def encode_observations(self, observations, state=None):
+        ego_dim = self.ego_dim
+        partner_dim = self.max_partner_objects * self.partner_features
+        ego_obs = observations[:, :ego_dim]
+        partner_obs = observations[:, ego_dim : ego_dim + partner_dim]
+        road_obs = observations[:, ego_dim + partner_dim :]
+
+        partner_objects = partner_obs.view(-1, self.max_partner_objects, self.partner_features)
+        road_objects = road_obs.view(-1, self.max_road_objects, self.road_features)
+        road_continuous = road_objects[:, :, : self.road_features - 1]
+        road_categorical = road_objects[:, :, self.road_features - 1]
+        road_onehot = F.one_hot(road_categorical.long(), num_classes=7)
+        road_objects = torch.cat([road_continuous, road_onehot], dim=2)
+
+        ego_features = self.ego_encoder(ego_obs)
+        mixed_features = self.road_agent_mixer(road_objects, partner_objects)
+
+        concat_features = torch.cat([ego_features, mixed_features], dim=1)
+        return F.relu(self.shared_embedding(concat_features))
+
+    def dist(self, obs):
+        hidden = self.encode_observations(obs.float())
+        return [Categorical(logits=head(hidden)) for head in self.heads]
+
+    def forward(self, obs, deterministic=False):
+        dists = self.dist(obs)
+        actions = [d.logits.argmax(dim=-1) if deterministic else d.sample() for d in dists]
+        return actions[0] if self.num_heads == 1 else torch.stack(actions, dim=-1)
+
+    def get_action_dist_logits(self, obs):
+        """Get logits from all heads. Returns list of tensors."""
+        return [d.logits for d in self.dist(obs)]
+
+    def _log_prob(self, obs, expert_actions):
+        dists = self.dist(obs)
+        if self.num_heads == 1:
+            return dists[0].log_prob(expert_actions.squeeze(-1).long()).mean()
+        log_prob = sum(d.log_prob(expert_actions[:, i].long()).mean() for i, d in enumerate(dists))
+        return log_prob / self.num_heads
+
+    def _entropy(self, obs):
+        dists = self.dist(obs)
+        if self.num_heads == 1:
+            return dists[0].entropy().mean().item()
+        return {f"entropy_head_{i}": d.entropy().mean().item() for i, d in enumerate(dists)}
+
+
+class BaseBCPolicy(nn.Module):
     """BC policy supporting both joint (single head) and independent (multi-head) action spaces."""
 
     def __init__(
@@ -181,6 +272,7 @@ class BCPolicy(nn.Module):
 
 
 
+BCPolicy = Union[BaseBCPolicy, BCMixerPolicy]
 
 # ---------------------------------------------------------------------------
 # Checkpoint helpers
@@ -224,6 +316,7 @@ def load_bc_policy(
     hidden_size: int,
     output_sizes: list,
     device: str = "cpu",
+    model = BaseBCPolicy,
 ) -> tuple[BCPolicy, dict]:
     """Load a BCPolicy from a checkpoint file.
 
@@ -234,7 +327,7 @@ def load_bc_policy(
         policy  : BCPolicy with weights loaded, set to eval() and frozen.
         metrics : Performance metrics dict (empty dict for legacy checkpoints).
     """
-    policy = BCPolicy(
+    policy = model(
         obs_dim=obs_dim,
         input_size=input_size,
         max_partner_objects=max_partner_objects,
@@ -789,6 +882,7 @@ def finetune(
     lr_override: float = None,
     top_k: int = 32,
     max_dev: float = None,
+    model = BCPolicy, 
 ):
     output_sizes = get_output_sizes(dynamics_model)
     run = wandb.init(
@@ -821,6 +915,7 @@ def finetune(
     num_maps = config.num_maps
     eval_frequency = config.eval_frequency
     val_patience = config.val_patience
+    weight_decay = config.weight_decay
 
     print(
         f"dynamics={dynamics_model}  lr={lr}  hidden={hidden_size}  num_maps={num_maps}  "
@@ -844,8 +939,8 @@ def finetune(
     driver_env = env.driver_env
 
     # Validation env: same config but uses a held-out set of maps
-    val_args = build_env_args(dynamics_model, num_maps=229)
-    val_args["env"]["map_dir"] = "resources/drive/binaries/validation"
+    val_args = build_env_args(dynamics_model, num_maps=10000)
+    val_args["env"]["map_dir"] = "/spicy/validation"
     val_env = load_env("puffer_drive", val_args)
     val_driver_env = val_env.driver_env
 
@@ -853,7 +948,7 @@ def finetune(
     print(f"Device: {device}")
 
     # load ckpt
-    policy = BCPolicy(
+    policy = model(
         obs_dim=driver_env.num_obs,
         input_size=config.input_size,
         max_partner_objects=driver_env.max_partner_objects,
@@ -880,7 +975,7 @@ def finetune(
     print(f"Parameters: {param_count:,}")
     wandb.log({"model/param_count": param_count})
 
-    optimizer = Adam(policy.parameters(), lr=lr)
+    optimizer = AdamW(policy.parameters(), lr=lr, weight_decay=weight_decay)
 
     # Train data is generated by CAT-K closed-loop rollouts each epoch.
     # Validation data: expert (obs, action) pairs, as in BC training
@@ -1045,6 +1140,7 @@ def train(
     tau: float = 1.0,
     topk: int = 64,
     t_min: int = None,
+    model = BCPolicy,
 ):
     output_sizes = get_output_sizes(dynamics_model)
     if teacher_labels is not None and dynamics_model != "delta_local":
@@ -1083,6 +1179,7 @@ def train(
     num_maps = config.num_maps
     eval_frequency = config.eval_frequency
     val_patience = config.val_patience
+    weight_decay = config.weight_decay
 
     print(
         f"dynamics={dynamics_model}  lr={lr}  hidden={hidden_size}  num_maps={num_maps}  "
@@ -1111,7 +1208,7 @@ def train(
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Device: {device}")
 
-    policy = BCPolicy(
+    policy = model(
         obs_dim=driver_env.num_obs,
         input_size=config.input_size,
         max_partner_objects=driver_env.max_partner_objects,
@@ -1127,7 +1224,7 @@ def train(
     print(f"Parameters: {param_count:,}")
     wandb.log({"model/param_count": param_count})
 
-    optimizer = Adam(policy.parameters(), lr=lr)
+    optimizer = AdamW(policy.parameters(), lr=lr, weight_decay=weight_decay)
 
     distiller = val_distiller = None
     if teacher_labels is not None:
@@ -1347,6 +1444,7 @@ def parse_args():
             p.add_argument("--tau", type=float, default=1.0, help="Teacher softmax temperature")
             p.add_argument("--topk", type=int, default=64, help="Teacher tokens kept per step")
             p.add_argument("--t-min", type=int, default=None, help="First step using teacher labels")
+            p.add_argument("--model", type=str, default="default", help="Which model to train")
         if name == "multi":
             p.add_argument("--map-dir", type=str, default=None, help="Override map_dir for all runs")
 
@@ -1379,6 +1477,7 @@ if __name__ == "__main__":
             tau=args.tau,
             topk=args.topk,
             t_min=args.t_min,
+            model=BCMixerPolicy if args.model == "BCMixerPolicy" else BaseBCPolicy,
         )
 
     elif args.mode == "finetune":
@@ -1390,6 +1489,7 @@ if __name__ == "__main__":
             lr_override=args.lr,
             top_k=args.top_k,
             max_dev=args.max_dev,
+            model=BCMixerPolicy if args.model == "BCMixerPolicy" else BaseBCPolicy,
         )
 
     elif args.mode == "multi":
