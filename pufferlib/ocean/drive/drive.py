@@ -119,6 +119,7 @@ class Drive(pufferlib.PufferEnv):
         map_dir="resources/drive/binaries/training",
         ini_file_path=DEFAULT_INI_FILE,
         reg_mode="None",
+        reg_bc_model_name="BCPolicy",
         anchor_cpt_path=None,
         pid_anchor_smearing=0.0,
         pid_mask_long_actions=False,
