@@ -9,6 +9,8 @@ import pufferlib.models
 from pufferlib.models import Default as Policy  # noqa: F401
 from pufferlib.models import Convolutional as Conv
 from pufferlib.ocean.attention import AttentionBlock  # noqa: F401
+from pufferlib.ocean.smart.modules.mixer import RoadAgentMixer  # noqa: F401
+
 
 
 Recurrent = pufferlib.models.LSTMWrapper
@@ -131,30 +133,20 @@ class BCPolicy(nn.Module):
 
 class BCMixerPolicy(nn.Module):
     """BC policy supporting both joint (single head) and independent (multi-head) action spaces."""
-    def __init__(
-        self,
-        obs_dim,
-        input_size,
-        max_partner_objects,
-        partner_features,
-        max_road_objects,
-        road_features,
-        ego_dim,
-        hidden_size,
-        output_sizes,
-    ):
+    def __init__(self, env, input_size=128, hidden_size=128, **kwargs):
         super().__init__()
-
+        output_sizes = env.single_action_space.nvec.tolist()
         self.num_heads = len(output_sizes)
         self.hidden_size = hidden_size
-        self.obs_dim = obs_dim
+        self.obs_dim = env.single_observation_space.shape[0]
+        self.max_partner_objects = env.max_partner_objects
+        self.partner_features = env.partner_features
+        self.max_road_objects = env.max_road_objects
+        self.road_features = env.road_features
+        self.road_features_after_onehot = env.road_features + 6  # 6 is the number of one-hot encoded categories
+        self.ego_dim = env.ego_features
+        self.is_continuous = False
 
-        self.max_partner_objects = max_partner_objects
-        self.partner_features = partner_features
-        self.max_road_objects = max_road_objects
-        self.road_features = road_features
-        self.road_features_after_onehot = road_features + 6
-        self.ego_dim = ego_dim
 
         self.ego_encoder = nn.Sequential(
             pufferlib.pytorch.layer_init(nn.Linear(self.ego_dim, input_size)),
