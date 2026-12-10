@@ -316,7 +316,7 @@ class PuffeRL:
         # delta_local heads are (dx, dy, dyaw): mask dx from the PID KL and/or (dy, dyaw) from the BC KL
         self.pid_masked_heads = (0,) if full_args["env"].get("pid_mask_long_actions", False) else ()
         self.bc_masked_heads = (1, 2) if full_args["env"].get("bc_mask_lat_actions", False) else ()
-        self.bc_anchor, self.data = self.vecenv.driver_env._init_regularization_strategy(device=config["device"])
+        self.bc_anchor, self.data = self.vecenv.driver_env._init_regularization_strategy(device=config["device"], policy=full_args["env"].get("reg_bc_model_name", "BCPolicy"))
         self.uses_pid_anchor = self.reg_mode in ("kl_pid_anchor", "kl_joint_anchor")
         self.uses_bc_anchor = self.reg_mode in ("kl_anchor", "kl_joint_anchor")
         if self.uses_pid_anchor:

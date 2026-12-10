@@ -45,7 +45,7 @@ class RoadAgentMixer(nn.Module):
     def forward(self, road: Tensor, agents: Tensor) -> Tensor:
         _, A, _ = agents.shape
 
-        road = self.road_proj(road)[:, None]
+        road = self.road_proj(road)
         agents = self.agent_proj(agents)
         agents = self.agent_mixer_layer(agents)[:, 0:1] # remove all but one agent
 

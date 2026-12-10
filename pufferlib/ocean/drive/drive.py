@@ -769,7 +769,7 @@ class Drive(pufferlib.PufferEnv):
             dim=1,
         )
 
-    def _init_regularization_strategy(self, device="cuda"):
+    def _init_regularization_strategy(self, device="cuda", policy="BCPolicy"):
         bc_anchor = None
         data = {}
 
@@ -804,6 +804,7 @@ class Drive(pufferlib.PufferEnv):
                 hidden_size=512,
                 output_sizes=output_sizes,
                 device=device,
+                model=policy,
             )
 
             # Open-loop checkpoint metrics

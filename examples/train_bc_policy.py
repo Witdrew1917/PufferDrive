@@ -320,7 +320,7 @@ def load_bc_policy(
     hidden_size: int,
     output_sizes: list,
     device: str = "cpu",
-    model = BaseBCPolicy,
+    model: str = "BCPolicy",
 ) -> tuple[BCPolicy, dict]:
     """Load a BCPolicy from a checkpoint file.
 
@@ -331,7 +331,8 @@ def load_bc_policy(
         policy  : BCPolicy with weights loaded, set to eval() and frozen.
         metrics : Performance metrics dict (empty dict for legacy checkpoints).
     """
-    policy = model(
+    policy_cls = globals()[model]
+    policy = policy_cls(
         obs_dim=obs_dim,
         input_size=input_size,
         max_partner_objects=max_partner_objects,
