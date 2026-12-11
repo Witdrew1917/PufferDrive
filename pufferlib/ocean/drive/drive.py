@@ -766,7 +766,9 @@ class Drive(pufferlib.PufferEnv):
     def _prepare_bc_anchor_observations(self, observations):
         partner_end = self.ego_features + self.max_partner_objects * self.partner_features
         road_end = partner_end + self.max_road_objects * self.road_features
-        if not self.navigation or self.dynamics_model not in ("delta_local", "jerk"):
+        if self.dynamics_model == "jerk":
+            return observations  # DifferentiatedBCPolicy filters the raw observations itself
+        if not self.navigation or self.dynamics_model != "delta_local":
             # Drop trailing PID targets: the BC anchor treats everything after partners as road objects
             return observations[:, :road_end] if self.record_pid_anchor else observations
 
@@ -781,51 +783,45 @@ class Drive(pufferlib.PufferEnv):
         data = {}
 
         if self.reg_mode in (RegMode.KL_ANCHOR, RegMode.KL_JOINT_ANCHOR):
-            from examples.train_bc_policy import DifferentiatedBCPolicy, load_bc_policy
+            from examples.train_bc_policy import load_bc_policy, load_bc_weights
+            from pufferlib.ocean.torch import DifferentiatedBCPolicy
 
             # Jerk has no BC of its own: differentiate a delta_local BC into jerk bins (DifferentiatedBCPolicy)
             anchor_dynamics_model = "delta_local" if self.dynamics_model == "jerk" else self.dynamics_model
-            if anchor_dynamics_model == "delta_local":
-                output_sizes = [binding.NUM_DX_BINS, binding.NUM_DY_BINS, binding.NUM_YAW_BINS]
-            else:
-                output_sizes = [self.joint_action_space_size]
-
             if self.anchor_cpt_path is None:
                 self.anchor_cpt_path = f"models/bc_{anchor_dynamics_model}_{self.num_maps}.pt"
 
-            anchor_ego_features = self.ego_features
-            anchor_obs_dim = self.num_obs
-            if self.navigation and self.dynamics_model in ("delta_local", "jerk"):
-                anchor_ego_features -= binding.NAVIGATION_EGO_FEATURES
-                anchor_obs_dim -= binding.NAVIGATION_EGO_FEATURES + self.max_waypoints * self.waypoint_features
-            if self.record_pid_anchor:
-                anchor_obs_dim -= 3  # PID targets are stripped in _prepare_bc_anchor_observations
             if self.dynamics_model == "jerk":
-                # DifferentiatedBCPolicy rewrites the jerk ego block to the delta_local layout
-                anchor_obs_dim -= anchor_ego_features - binding.EGO_FEATURES
-                anchor_ego_features = binding.EGO_FEATURES
+                bc_anchor = DifferentiatedBCPolicy(self, bc_model_name=policy, bc_input_size=128, bc_hidden_size=512)
+                metrics = load_bc_weights(bc_anchor.to(device), self.anchor_cpt_path, device)
+            else:
+                if self.dynamics_model == "delta_local":
+                    output_sizes = [binding.NUM_DX_BINS, binding.NUM_DY_BINS, binding.NUM_YAW_BINS]
+                else:
+                    output_sizes = [self.joint_action_space_size]
 
-            bc_anchor, metrics = load_bc_policy(
-                checkpoint_path=self.anchor_cpt_path,
-                obs_dim=anchor_obs_dim,
-                input_size=128,
-                max_partner_objects=self.max_partner_objects,
-                partner_features=self.partner_features,
-                max_road_objects=self.max_road_objects,
-                road_features=self.road_features,
-                ego_dim=anchor_ego_features,
-                hidden_size=512,
-                output_sizes=output_sizes,
-                device=device,
-                model=policy,
-            )
-            if self.dynamics_model == "jerk":
-                bc_anchor = DifferentiatedBCPolicy(
-                    bc_anchor,
-                    dt=self.dt,
-                    sigma_long=self.jerk_anchor_sigma_long,
-                    sigma_lat=self.jerk_anchor_sigma_lat,
-                ).to(device)
+                anchor_ego_features = self.ego_features
+                anchor_obs_dim = self.num_obs
+                if self.navigation and self.dynamics_model == "delta_local":
+                    anchor_ego_features -= binding.NAVIGATION_EGO_FEATURES
+                    anchor_obs_dim -= binding.NAVIGATION_EGO_FEATURES + self.max_waypoints * self.waypoint_features
+                if self.record_pid_anchor:
+                    anchor_obs_dim -= 3  # PID targets are stripped in _prepare_bc_anchor_observations
+
+                bc_anchor, metrics = load_bc_policy(
+                    checkpoint_path=self.anchor_cpt_path,
+                    obs_dim=anchor_obs_dim,
+                    input_size=128,
+                    max_partner_objects=self.max_partner_objects,
+                    partner_features=self.partner_features,
+                    max_road_objects=self.max_road_objects,
+                    road_features=self.road_features,
+                    ego_dim=anchor_ego_features,
+                    hidden_size=512,
+                    output_sizes=output_sizes,
+                    device=device,
+                    model=policy,
+                )
 
             # Open-loop checkpoint metrics
             if metrics:

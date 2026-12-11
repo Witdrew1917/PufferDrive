@@ -18,10 +18,11 @@ Usage:
 
 import argparse
 import os
+from types import SimpleNamespace
 from typing import Union
 import wandb
 import torch
-from torch import nn, Tensor
+from torch import Tensor
 import torch.nn.functional as F
 from torch.optim import Adam, AdamW
 from torch.utils.data import DataLoader, TensorDataset
@@ -29,12 +30,21 @@ from torch.distributions.categorical import Categorical
 import numpy as np
 import matplotlib.pyplot as plt
 import seaborn as sns
+import gymnasium
 
-from pufferlib.ocean.smart.modules.mixer import RoadAgentMixer
 from pufferlib.pufferl import load_config, load_env
 from pufferlib.ocean.drive import binding
-import pufferlib
-import pufferlib.models
+from pufferlib.ocean.torch import (
+    BC_MODELS,
+    BCMixerPolicy,
+    BCPolicy,
+    DX_VALUES,
+    DY_VALUES,
+    MAX_DX,
+    MAX_DY,
+    MAX_DYAW,
+    YAW_VALUES,
+)
 from pufferlib.ocean.smart.utils import cal_polygon_contour, transform_to_global
 
 CHECKPOINT_PATH = "models/anchors"
@@ -46,9 +56,6 @@ MAP_DIR = "/spicy/training"
 NUM_DX = binding.NUM_DX_BINS
 NUM_DY = binding.NUM_DY_BINS
 NUM_YAW = binding.NUM_YAW_BINS
-MAX_DX = 3.5
-MAX_DY = 0.1
-MAX_DYAW = np.pi / 6.0
 
 DX_STEP = 2 * MAX_DX / (NUM_DX - 1)
 DY_STEP = 2 * MAX_DY / (NUM_DY - 1)
@@ -59,9 +66,6 @@ HEAD_STEP_SIZES = {"dx": DX_STEP, "dy": DY_STEP, "dyaw": YAW_STEP}
 # Kinematic constraints of the delta_local model (drive.h, not exported by binding)
 A_LONG_MAX = 8.0
 MAX_STEER = 0.7
-DX_VALUES = -MAX_DX + DX_STEP * torch.arange(NUM_DX)
-DY_VALUES = -MAX_DY + DY_STEP * torch.arange(NUM_DY)
-YAW_VALUES = -MAX_DYAW + YAW_STEP * torch.arange(NUM_YAW)
 
 # ---------------------------------------------------------------------------
 # Multi-run config
@@ -81,300 +85,32 @@ TRAIN_DEFAULTS = {
     "weight_decay": 1e-4,
 }
 
-# Jerk action space and ego observation layout of the JERK dynamics model (drive.h)
-JERK_LONG = torch.tensor([-15.0, -4.0, 0.0, 4.0])
-JERK_LAT = torch.tensor([-4.0, 0.0, 4.0])
-MAX_SPEED = 100.0
-JERK_STEER_IDX, JERK_A_LONG_IDX, JERK_A_LAT_IDX, JERK_TYPE_IDX = 10, 11, 12, 14
-COMMON_EGO_FEATURES = 10  # Ego features shared by all dynamics models (conditioning, goal, speed, size, collision)
-
-
-class DifferentiatedBCPolicy(nn.Module):
-    """Wraps a delta_local BC policy as an anchor for the discrete JERK dynamics model.
-
-    Consumes JERK-layout observations (base ego + partners + road; no navigation/PID features), rewrites the ego
-    block to the delta_local layout, and differentiates the BC's expected local displacement into a jerk:
-
-        a_long_des = (E[dx] / dt - v) / dt           (v plays the role of prev_dx / dt, as during BC training)
-        a_lat_des  = (E[dx] / dt) * (E[dyaw] / dt)   (speed times yaw rate)
-        jerk_des   = (a_des - a) / dt
-
-    Expected values are used because a single delta_local bin spans ~140 m/s^3 of jerk at dt = 0.1, so a per-bin
-    mapping collapses onto the extreme jerk bins. The anchor puts all mass on the nearest jerk bin, or, if sigma > 0,
-    smears it with a Gaussian (in m/s^3) over the jerk bins. Returns the joint (long_idx * 3 + lat_idx) logits.
-    """
-
-    def __init__(self, bc_policy, dt, sigma_long=0.0, sigma_lat=0.0, log_floor=-18.0):
-        super().__init__()
-        self.bc_policy = bc_policy
-        self.dt = dt
-        self.sigma_long = float(sigma_long)
-        self.sigma_lat = float(sigma_lat)
-        self.log_floor = log_floor
-        self.register_buffer("jerk_long", JERK_LONG.clone())
-        self.register_buffer("jerk_lat", JERK_LAT.clone())
-        self.register_buffer("dx_values", DX_VALUES.float())
-        self.register_buffer("yaw_values", YAW_VALUES.float())
-
-    @staticmethod
-    def to_delta_local_obs(obs):
-        """JERK ego block (15) -> delta_local ego block (12); partner and road features are unchanged."""
-        zeros = torch.zeros_like(obs[:, :1])
-        return torch.cat(
-            (
-                obs[:, :COMMON_EGO_FEATURES],
-                zeros,
-                obs[:, JERK_TYPE_IDX : JERK_TYPE_IDX + 1],
-                obs[:, binding.EGO_FEATURES_JERK :],
-            ),
-            dim=1,
-        )
-
-    @staticmethod
-    def vehicle_state(obs):
-        """Undo the JERK ego normalization in drive.h: returns signed speed, a_long, a_lat."""
-        speed = obs[:, 6] * MAX_SPEED
-        a_long_obs = obs[:, JERK_A_LONG_IDX]
-        a_long = torch.where(a_long_obs < 0, a_long_obs * -JERK_LONG[0].item(), a_long_obs * JERK_LONG[-1].item())
-        a_lat = obs[:, JERK_A_LAT_IDX] * JERK_LAT[-1].item()
-        return speed, a_long, a_lat
-
-    def desired_jerk(self, obs):
-        obs = obs.float()
-        logits_dx, _, logits_yaw = self.bc_policy.get_action_dist_logits(self.to_delta_local_obs(obs))
-        exp_dx = torch.softmax(logits_dx.float(), dim=-1) @ self.dx_values
-        exp_dyaw = torch.softmax(logits_yaw.float(), dim=-1) @ self.yaw_values
-
-        speed, a_long, a_lat = self.vehicle_state(obs)
-        mean_speed = exp_dx / self.dt
-        a_long_des = (mean_speed - speed) / self.dt
-        a_lat_des = mean_speed * exp_dyaw / self.dt
-        return (a_long_des - a_long) / self.dt, (a_lat_des - a_lat) / self.dt
-
-    def _bin_logits(self, target, bins, sigma):
-        dist = target[:, None] - bins[None]
-        if sigma > 0:
-            return torch.log_softmax(-0.5 * (dist / sigma) ** 2, dim=-1).clamp_min(self.log_floor)
-        nearest = dist.abs().argmin(dim=-1)
-        return torch.full_like(dist, self.log_floor).scatter_(1, nearest[:, None], 0.0)
-
-    def get_action_dist_logits(self, obs):
-        jerk_long_des, jerk_lat_des = self.desired_jerk(obs)
-        logits_long = self._bin_logits(jerk_long_des, self.jerk_long, self.sigma_long)
-        logits_lat = self._bin_logits(jerk_lat_des, self.jerk_lat, self.sigma_lat)
-        joint = logits_long[:, :, None] + logits_lat[:, None, :]  # Matches drive.h: a = long_idx * num_lat + lat_idx
-        return [joint.flatten(1)]
-
-    def dist(self, obs):
-        return [Categorical(logits=l) for l in self.get_action_dist_logits(obs)]
-
-    def forward(self, obs, deterministic=False):
-        (d,) = self.dist(obs)
-        return d.logits.argmax(dim=-1) if deterministic else d.sample()
-
-
-class BCMixerPolicy(nn.Module):
-    """BC policy supporting both joint (single head) and independent (multi-head) action spaces."""
-    def __init__(
-        self,
-        obs_dim,
-        input_size,
-        max_partner_objects,
-        partner_features,
-        max_road_objects,
-        road_features,
-        ego_dim,
-        hidden_size,
-        output_sizes,
-    ):
-        super().__init__()
-
-        self.num_heads = len(output_sizes)
-        self.hidden_size = hidden_size
-        self.obs_dim = obs_dim
-
-        self.max_partner_objects = max_partner_objects
-        self.partner_features = partner_features
-        self.max_road_objects = max_road_objects
-        self.road_features = road_features
-        self.road_features_after_onehot = road_features + 6
-        self.ego_dim = ego_dim
-
-        self.ego_encoder = nn.Sequential(
-            pufferlib.pytorch.layer_init(nn.Linear(self.ego_dim, input_size)),
-            nn.ReLU(),
-            nn.LayerNorm(input_size),
-            pufferlib.pytorch.layer_init(nn.Linear(input_size, input_size)),
-        )
-        self.road_agent_mixer = RoadAgentMixer(self.max_road_objects,
-                                               self.road_features_after_onehot,
-                                               self.max_partner_objects,
-                                               self.partner_features,
-                                               input_size)
-        self.shared_embedding = nn.Sequential(
-            pufferlib.pytorch.layer_init(nn.Linear(2 * input_size, 512)),
-            nn.ReLU(),
-            pufferlib.pytorch.layer_init(nn.Linear(512, hidden_size)),
-        )
-
-        self.heads = nn.ModuleList([nn.Linear(hidden_size, s) for s in output_sizes])
-
-    def encode_observations(self, observations, state=None):
-        ego_dim = self.ego_dim
-        partner_dim = self.max_partner_objects * self.partner_features
-        ego_obs = observations[:, :ego_dim]
-        partner_obs = observations[:, ego_dim : ego_dim + partner_dim]
-        road_obs = observations[:, ego_dim + partner_dim :]
-
-        partner_objects = partner_obs.view(-1, self.max_partner_objects, self.partner_features)
-        road_objects = road_obs.view(-1, self.max_road_objects, self.road_features)
-        road_continuous = road_objects[:, :, : self.road_features - 1]
-        road_categorical = road_objects[:, :, self.road_features - 1]
-        road_onehot = F.one_hot(road_categorical.long(), num_classes=7)
-        road_objects = torch.cat([road_continuous, road_onehot], dim=2)
-
-        ego_features = self.ego_encoder(ego_obs)
-        mixed_features = self.road_agent_mixer(road_objects, partner_objects)
-
-        concat_features = torch.cat([ego_features, mixed_features], dim=1)
-        return F.relu(self.shared_embedding(concat_features))
-
-    def dist(self, obs):
-        hidden = self.encode_observations(obs.float())
-        return [Categorical(logits=head(hidden)) for head in self.heads]
-
-    def forward(self, obs, deterministic=False):
-        dists = self.dist(obs)
-        actions = [d.logits.argmax(dim=-1) if deterministic else d.sample() for d in dists]
-        return actions[0] if self.num_heads == 1 else torch.stack(actions, dim=-1)
-
-    def get_action_dist_logits(self, obs):
-        """Get logits from all heads. Returns list of tensors."""
-        return [d.logits for d in self.dist(obs)]
-
-    def _log_prob(self, obs, expert_actions):
-        dists = self.dist(obs)
-        if self.num_heads == 1:
-            return dists[0].log_prob(expert_actions.squeeze(-1).long()).mean()
-        log_prob = sum(d.log_prob(expert_actions[:, i].long()).mean() for i, d in enumerate(dists))
-        return log_prob / self.num_heads
-
-    def _entropy(self, obs):
-        dists = self.dist(obs)
-        if self.num_heads == 1:
-            return dists[0].entropy().mean().item()
-        return {f"entropy_head_{i}": d.entropy().mean().item() for i, d in enumerate(dists)}
-
-
-class BaseBCPolicy(nn.Module):
-    """BC policy supporting both joint (single head) and independent (multi-head) action spaces."""
-
-    def __init__(
-        self,
-        obs_dim,
-        input_size,
-        max_partner_objects,
-        partner_features,
-        max_road_objects,
-        road_features,
-        ego_dim,
-        hidden_size,
-        output_sizes,
-    ):
-        super().__init__()
-
-        self.num_heads = len(output_sizes)
-        self.hidden_size = hidden_size
-        self.obs_dim = obs_dim
-
-        self.max_partner_objects = max_partner_objects
-        self.partner_features = partner_features
-        self.max_road_objects = max_road_objects
-        self.road_features = road_features
-        self.road_features_after_onehot = road_features + 6
-        self.ego_dim = ego_dim
-
-        self.ego_encoder = nn.Sequential(
-            pufferlib.pytorch.layer_init(nn.Linear(self.ego_dim, input_size)),
-            nn.ReLU(),
-            nn.LayerNorm(input_size),
-            pufferlib.pytorch.layer_init(nn.Linear(input_size, input_size)),
-        )
-        self.road_encoder = nn.Sequential(
-            pufferlib.pytorch.layer_init(nn.Linear(self.road_features_after_onehot, input_size)),
-            nn.ReLU(),
-            nn.LayerNorm(input_size),
-            pufferlib.pytorch.layer_init(nn.Linear(input_size, input_size)),
-        )
-        self.partner_encoder = nn.Sequential(
-            pufferlib.pytorch.layer_init(nn.Linear(self.partner_features, input_size)),
-            nn.ReLU(),
-            nn.LayerNorm(input_size),
-            pufferlib.pytorch.layer_init(nn.Linear(input_size, input_size)),
-        )
-        self.shared_embedding = nn.Sequential(
-            pufferlib.pytorch.layer_init(nn.Linear(3 * input_size, 512)),
-            nn.ReLU(),
-            pufferlib.pytorch.layer_init(nn.Linear(512, hidden_size)),
-        )
-        self.heads = nn.ModuleList([nn.Linear(hidden_size, s) for s in output_sizes])
-
-    def encode_observations(self, observations, state=None):
-        ego_dim = self.ego_dim
-        partner_dim = self.max_partner_objects * self.partner_features
-        ego_obs = observations[:, :ego_dim]
-        partner_obs = observations[:, ego_dim : ego_dim + partner_dim]
-        road_obs = observations[:, ego_dim + partner_dim :]
-
-        partner_objects = partner_obs.view(-1, self.max_partner_objects, self.partner_features)
-        road_objects = road_obs.view(-1, self.max_road_objects, self.road_features)
-        road_continuous = road_objects[:, :, : self.road_features - 1]
-        road_categorical = road_objects[:, :, self.road_features - 1]
-        road_onehot = F.one_hot(road_categorical.long(), num_classes=7)
-        road_objects = torch.cat([road_continuous, road_onehot], dim=2)
-
-        ego_features = self.ego_encoder(ego_obs)
-        partner_features, _ = self.partner_encoder(partner_objects).max(dim=1)
-        road_features, _ = self.road_encoder(road_objects).max(dim=1)
-
-        concat_features = torch.cat([ego_features, road_features, partner_features], dim=1)
-        return F.relu(self.shared_embedding(concat_features))
-
-    def dist(self, obs):
-        hidden = self.encode_observations(obs.float())
-        return [Categorical(logits=head(hidden)) for head in self.heads]
-
-    def forward(self, obs, deterministic=False):
-        dists = self.dist(obs)
-        actions = [d.logits.argmax(dim=-1) if deterministic else d.sample() for d in dists]
-        return actions[0] if self.num_heads == 1 else torch.stack(actions, dim=-1)
-
-    def get_action_dist_logits(self, obs):
-        """Get logits from all heads. Returns list of tensors."""
-        return [d.logits for d in self.dist(obs)]
-
-    def _log_prob(self, obs, expert_actions):
-        dists = self.dist(obs)
-        if self.num_heads == 1:
-            return dists[0].log_prob(expert_actions.squeeze(-1).long()).mean()
-        log_prob = sum(d.log_prob(expert_actions[:, i].long()).mean() for i, d in enumerate(dists))
-        return log_prob / self.num_heads
-
-    def _entropy(self, obs):
-        dists = self.dist(obs)
-        if self.num_heads == 1:
-            return dists[0].entropy().mean().item()
-        return {f"entropy_head_{i}": d.entropy().mean().item() for i, d in enumerate(dists)}
-
-
-
-# "BCPolicy" is the name used by configs (reg_bc_model_name) and other scripts, so it must stay a concrete class.
-BCPolicy = BaseBCPolicy
-AnyBCPolicy = Union[BaseBCPolicy, BCMixerPolicy]
+AnyBCPolicy = Union[BCPolicy, BCMixerPolicy]
 
 # ---------------------------------------------------------------------------
 # Checkpoint helpers
 # ---------------------------------------------------------------------------
+
+
+def bc_model_spec(
+    obs_dim, max_partner_objects, partner_features, max_road_objects, road_features, ego_dim, output_sizes
+):
+    """Env-like stand-in for the torch.py BC constructors, for anchors whose layout differs from the env's."""
+    return SimpleNamespace(
+        single_observation_space=gymnasium.spaces.Box(low=-1, high=1, shape=(obs_dim,)),
+        single_action_space=gymnasium.spaces.MultiDiscrete(output_sizes),
+        max_partner_objects=max_partner_objects,
+        partner_features=partner_features,
+        max_road_objects=max_road_objects,
+        road_features=road_features,
+        ego_features=ego_dim,
+    )
+
+
+def predict_actions(policy, obs, deterministic=True):
+    """Integer actions [N] (single head) or [N, num_heads]; torch.py BC policies return float / per-head lists."""
+    actions = policy(obs, deterministic=deterministic)
+    return torch.stack(actions, dim=-1).long() if isinstance(actions, list) else actions.long()
 
 
 def save_checkpoint(path: str, policy: AnyBCPolicy, metrics: dict):
@@ -402,44 +138,9 @@ def save_checkpoint(path: str, policy: AnyBCPolicy, metrics: dict):
     torch.save(checkpoint, path)
 
 
-def load_bc_policy(
-    checkpoint_path: str,
-    obs_dim: int,
-    input_size: int,
-    max_partner_objects: int,
-    partner_features: int,
-    max_road_objects: int,
-    road_features: int,
-    ego_dim: int,
-    hidden_size: int,
-    output_sizes: list,
-    device: str = "cpu",
-    model: str = "BCPolicy",
-) -> tuple[AnyBCPolicy, dict]:
-    """Load a BCPolicy from a checkpoint file.
-
-    Supports both the legacy format (bare state_dict) and the new format
-    (dict with 'model_state_dict' and 'metrics' keys).
-
-    Returns:
-        policy  : BCPolicy with weights loaded, set to eval() and frozen.
-        metrics : Performance metrics dict (empty dict for legacy checkpoints).
-    """
-    policy_cls = globals()[model]
-    policy = policy_cls(
-        obs_dim=obs_dim,
-        input_size=input_size,
-        max_partner_objects=max_partner_objects,
-        partner_features=partner_features,
-        max_road_objects=max_road_objects,
-        road_features=road_features,
-        ego_dim=ego_dim,
-        hidden_size=hidden_size,
-        output_sizes=output_sizes,
-    ).to(device)
-
-    import numpy as np
-
+def load_bc_weights(policy, checkpoint_path: str, device: str = "cpu") -> dict:
+    """Load BC checkpoint weights into policy (any module whose load_state_dict accepts BC keys), freeze it and
+    return the checkpoint metrics. Supports the legacy (bare state_dict) and new ('model_state_dict') formats."""
     # weights_only=True is the safe default in PyTorch >= 2.6. Legacy checkpoints
     # may contain numpy scalars in the metrics dict, so we allowlist that type.
     with torch.serialization.safe_globals([np.core.multiarray.scalar]):
@@ -468,6 +169,38 @@ def load_bc_policy(
     else:
         print(f"Loaded BC policy from {checkpoint_path} (legacy checkpoint, no metrics)")
 
+    return metrics
+
+
+def load_bc_policy(
+    checkpoint_path: str,
+    obs_dim: int,
+    input_size: int,
+    max_partner_objects: int,
+    partner_features: int,
+    max_road_objects: int,
+    road_features: int,
+    ego_dim: int,
+    hidden_size: int,
+    output_sizes: list,
+    device: str = "cpu",
+    model: str = "BCPolicy",
+) -> tuple[AnyBCPolicy, dict]:
+    """Load a BCPolicy from a checkpoint file.
+
+    Supports both the legacy format (bare state_dict) and the new format
+    (dict with 'model_state_dict' and 'metrics' keys).
+
+    Returns:
+        policy  : BCPolicy with weights loaded, set to eval() and frozen.
+        metrics : Performance metrics dict (empty dict for legacy checkpoints).
+    """
+    spec = bc_model_spec(
+        obs_dim, max_partner_objects, partner_features, max_road_objects, road_features, ego_dim, output_sizes
+    )
+    policy = BC_MODELS[model](spec, input_size=input_size, hidden_size=hidden_size).to(device)
+
+    metrics = load_bc_weights(policy, checkpoint_path, device)
     return policy, metrics
 
 
@@ -672,7 +405,7 @@ def compute_head_metrics(policy, batch_obs, batch_actions, bin_tolerance=5):
 
 def compute_accuracy(policy, batch_obs, batch_actions):
     with torch.no_grad():
-        pred = policy(batch_obs, deterministic=True)
+        pred = predict_actions(policy, batch_obs)
         if policy.num_heads == 1:
             return (batch_actions.squeeze(-1) == pred).float().mean().item()
         return (batch_actions == pred).float().mean(dim=0).mean().item()
@@ -723,7 +456,7 @@ def save_action_distribution_plot(policy, dataset, dynamics_model, num_maps, run
 
         policy.eval()
         with torch.no_grad():
-            pred = policy(all_obs.to(device), deterministic=True).cpu().numpy().flatten()
+            pred = predict_actions(policy, all_obs.to(device)).cpu().numpy().flatten()
         pred_accel_idx = pred.astype(int) // NUM_STEER
         pred_steer_idx = pred.astype(int) % NUM_STEER
         pred_accel_vals = -4.0 + pred_accel_idx * accel_step
@@ -783,7 +516,7 @@ def save_action_distribution_plot(policy, dataset, dynamics_model, num_maps, run
 
         policy.eval()
         with torch.no_grad():
-            pred = policy(all_obs.to(device), deterministic=True).cpu().numpy()
+            pred = predict_actions(policy, all_obs.to(device)).cpu().numpy()
         pred_dx_vals = -MAX_DX + pred[:, 0].astype(int) * dx_step
         pred_dy_vals = -MAX_DY + pred[:, 1].astype(int) * dy_step
         pred_yaw_vals = -MAX_DYAW + pred[:, 2].astype(int) * yaw_step
@@ -896,7 +629,7 @@ def record_rollout_video(policy, dynamics_model, device, video_dir="bc_eval_vide
         for t in range(episode_length):
             with torch.no_grad():
                 obs_tensor = torch.as_tensor(obs, dtype=torch.float32, device=device)
-                actions = policy(obs_tensor, deterministic=True)
+                actions = predict_actions(policy, obs_tensor)
                 # Entropy of the actor distribution at this timestep (mean over agents/heads)
                 entropy = policy._entropy(obs_tensor)
                 if isinstance(entropy, dict):
@@ -1047,17 +780,7 @@ def finetune(
     print(f"Device: {device}")
 
     # load ckpt
-    policy = model(
-        obs_dim=driver_env.num_obs,
-        input_size=config.input_size,
-        max_partner_objects=driver_env.max_partner_objects,
-        partner_features=driver_env.partner_features,
-        max_road_objects=driver_env.max_road_objects,
-        road_features=driver_env.road_features,
-        ego_dim=driver_env.ego_features,
-        hidden_size=config.hidden_size,
-        output_sizes=output_sizes,
-    ).to(device)
+    policy = model(driver_env, input_size=config.input_size, hidden_size=config.hidden_size).to(device)
 
     with torch.serialization.safe_globals([np.core.multiarray.scalar]):
         raw = torch.load(ckpt_path, map_location=device, weights_only=True)
@@ -1307,17 +1030,7 @@ def train(
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Device: {device}")
 
-    policy = model(
-        obs_dim=driver_env.num_obs,
-        input_size=config.input_size,
-        max_partner_objects=driver_env.max_partner_objects,
-        partner_features=driver_env.partner_features,
-        max_road_objects=driver_env.max_road_objects,
-        road_features=driver_env.road_features,
-        ego_dim=driver_env.ego_features,
-        hidden_size=config.hidden_size,
-        output_sizes=output_sizes,
-    ).to(device)
+    policy = model(driver_env, input_size=config.input_size, hidden_size=config.hidden_size).to(device)
 
     param_count = sum(p.numel() for p in policy.parameters())
     print(f"Parameters: {param_count:,}")
@@ -1576,7 +1289,7 @@ if __name__ == "__main__":
             tau=args.tau,
             topk=args.topk,
             t_min=args.t_min,
-            model=BCMixerPolicy if args.model == "BCMixerPolicy" else BaseBCPolicy,
+            model=BCMixerPolicy if args.model == "BCMixerPolicy" else BCPolicy,
         )
 
     elif args.mode == "finetune":
@@ -1588,7 +1301,7 @@ if __name__ == "__main__":
             lr_override=args.lr,
             top_k=args.top_k,
             max_dev=args.max_dev,
-            model=BCMixerPolicy if args.model == "BCMixerPolicy" else BaseBCPolicy,
+            model=BCMixerPolicy if args.model == "BCMixerPolicy" else BCPolicy,
         )
 
     elif args.mode == "multi":

@@ -1,3 +1,7 @@
+import math
+from types import SimpleNamespace
+
+import gymnasium
 from torch import Tensor, nn
 import torch
 import torch.nn.functional as F
@@ -10,6 +14,15 @@ from pufferlib.models import Default as Policy  # noqa: F401
 from pufferlib.models import Convolutional as Conv
 from pufferlib.ocean.attention import AttentionBlock  # noqa: F401
 from pufferlib.ocean.smart.modules.mixer import RoadAgentMixer  # noqa: F401
+from pufferlib.ocean.drive import binding
+
+# delta_local bin values (drive.h)
+MAX_DX = 3.5
+MAX_DY = 0.1
+MAX_DYAW = math.pi / 6.0
+DX_VALUES = -MAX_DX + (2 * MAX_DX / (binding.NUM_DX_BINS - 1)) * torch.arange(binding.NUM_DX_BINS)
+DY_VALUES = -MAX_DY + (2 * MAX_DY / (binding.NUM_DY_BINS - 1)) * torch.arange(binding.NUM_DY_BINS)
+YAW_VALUES = -MAX_DYAW + (2 * MAX_DYAW / (binding.NUM_YAW_BINS - 1)) * torch.arange(binding.NUM_YAW_BINS)
 
 
 
@@ -218,6 +231,170 @@ class BCMixerPolicy(nn.Module):
         if self.num_heads == 1:
             return dists[0].entropy().mean().item()
         return {f"entropy_head_{i}": d.entropy().mean().item() for i, d in enumerate(dists)}
+
+# Jerk action space and ego observation layout of the JERK dynamics model (drive.h)
+JERK_LONG = torch.tensor([-15.0, -4.0, 0.0, 4.0])
+JERK_LAT = torch.tensor([-4.0, 0.0, 4.0])
+MAX_SPEED = 100.0
+JERK_STEER_IDX, JERK_A_LONG_IDX, JERK_A_LAT_IDX, JERK_TYPE_IDX = 10, 11, 12, 14
+COMMON_EGO_FEATURES = 10  # Ego features shared by all dynamics models (conditioning, goal, speed, size, collision)
+
+
+class DifferentiatedBCPolicy(nn.Module):
+    """Anchor/eval policy for the discrete JERK dynamics model, built on a delta_local BC policy.
+
+    Takes raw JERK env observations: drops navigation ego features, waypoints and PID targets, resets the reward /
+    lambda conditioning to the values the BC was trained with, rewrites the ego block to the delta_local layout,
+    and differentiates the BC's expected local displacement into a jerk:
+
+        a_long_des = (E[dx] / dt - v) / dt           (v plays the role of prev_dx / dt, as during BC training)
+        a_lat_des  = (E[dx] / dt) * (E[dyaw] / dt)   (speed times yaw rate)
+        jerk_des   = (a_des - a) / dt
+
+    Expected values are used because a single delta_local bin spans ~140 m/s^3 of jerk at dt = 0.1, so a per-bin
+    mapping collapses onto the extreme jerk bins. The anchor puts all mass on the nearest jerk bin, or, if sigma > 0,
+    smears it with a Gaussian (in m/s^3) over the jerk bins. Returns the joint (long_idx * 3 + lat_idx) logits.
+
+    input_size / hidden_size (the RL [policy] section) are ignored: the inner BC uses bc_input_size / bc_hidden_size.
+    load_state_dict accepts a plain delta_local BC checkpoint, so it can be loaded via pufferl's load_model_path.
+    """
+
+    supports_recurrent = False
+    # Reward / lambda conditioning the BC anchor is trained with (see pufferl.py)
+    BC_CONDITIONING = {
+        binding.LAMBDA_CONDITIONING_IDX: 0.0,
+        binding.REWARD_COLLISION_IDX: -1.0,
+        binding.REWARD_OFFROAD_COLLISION_IDX: -1.0,
+        binding.REWARD_GOAL_IDX: 1.0,
+    }
+
+    def __init__(
+        self,
+        env,
+        input_size=None,
+        hidden_size=None,
+        bc_model_name="BCPolicy",
+        bc_input_size=128,
+        bc_hidden_size=512,
+        sigma_long=None,
+        sigma_lat=None,
+        log_floor=-18.0,
+        **kwargs,
+    ):
+        super().__init__()
+        self.dt = env.dt
+        self.sigma_long = float(getattr(env, "jerk_anchor_sigma_long", 0.0) if sigma_long is None else sigma_long)
+        self.sigma_lat = float(getattr(env, "jerk_anchor_sigma_lat", 0.0) if sigma_lat is None else sigma_lat)
+        self.log_floor = log_floor
+        self.is_continuous = False
+        self.hidden_size = bc_hidden_size
+
+        # Raw env layout: [jerk ego | navigation ego] partners road [waypoints] [PID targets]
+        self.env_ego_dim = env.ego_features
+        self.partner_dim = env.max_partner_objects * env.partner_features
+        self.road_dim = env.max_road_objects * env.road_features
+
+        bc_spec = SimpleNamespace(
+            single_observation_space=gymnasium.spaces.Box(
+                low=-1, high=1, shape=(binding.EGO_FEATURES + self.partner_dim + self.road_dim,)
+            ),
+            single_action_space=gymnasium.spaces.MultiDiscrete(
+                [binding.NUM_DX_BINS, binding.NUM_DY_BINS, binding.NUM_YAW_BINS]
+            ),
+            max_partner_objects=env.max_partner_objects,
+            partner_features=env.partner_features,
+            max_road_objects=env.max_road_objects,
+            road_features=env.road_features,
+            ego_features=binding.EGO_FEATURES,
+        )
+        self.bc_policy = BC_MODELS[bc_model_name](bc_spec, input_size=bc_input_size, hidden_size=bc_hidden_size)
+
+        self.register_buffer("jerk_long", JERK_LONG.clone(), persistent=False)
+        self.register_buffer("jerk_lat", JERK_LAT.clone(), persistent=False)
+        self.register_buffer("dx_values", DX_VALUES.float(), persistent=False)
+        self.register_buffer("yaw_values", YAW_VALUES.float(), persistent=False)
+
+    def load_state_dict(self, state_dict, strict=True, assign=False):
+        if not any(k.startswith("bc_policy.") for k in state_dict):
+            state_dict = {f"bc_policy.{k}": v for k, v in state_dict.items()}
+        return super().load_state_dict(state_dict, strict=strict, assign=assign)
+
+    def filter_observations(self, obs):
+        """Raw JERK env obs -> base jerk ego (15) + partners + road, with BC reward / lambda conditioning."""
+        road_end = self.env_ego_dim + self.partner_dim + self.road_dim
+        obs = torch.cat(
+            (obs[:, : binding.EGO_FEATURES_JERK], obs[:, self.env_ego_dim : road_end]),
+            dim=1,
+        ).float()
+        for idx, value in self.BC_CONDITIONING.items():
+            obs[:, idx] = value
+        return obs
+
+    @staticmethod
+    def to_delta_local_obs(obs):
+        """Filtered JERK ego block (15) -> delta_local ego block (12); partner and road features are unchanged."""
+        zeros = torch.zeros_like(obs[:, :1])
+        return torch.cat(
+            (
+                obs[:, :COMMON_EGO_FEATURES],
+                zeros,
+                obs[:, JERK_TYPE_IDX : JERK_TYPE_IDX + 1],
+                obs[:, binding.EGO_FEATURES_JERK :],
+            ),
+            dim=1,
+        )
+
+    @staticmethod
+    def vehicle_state(obs):
+        """Undo the JERK ego normalization in drive.h: returns signed speed, a_long, a_lat."""
+        speed = obs[:, 6] * MAX_SPEED
+        a_long_obs = obs[:, JERK_A_LONG_IDX]
+        a_long = torch.where(a_long_obs < 0, a_long_obs * -JERK_LONG[0].item(), a_long_obs * JERK_LONG[-1].item())
+        a_lat = obs[:, JERK_A_LAT_IDX] * JERK_LAT[-1].item()
+        return speed, a_long, a_lat
+
+    def desired_jerk(self, obs):
+        """Desired (long, lat) jerk from raw JERK env observations."""
+        obs = self.filter_observations(obs)
+        logits_dx, _, logits_yaw = self.bc_policy.get_action_dist_logits(self.to_delta_local_obs(obs))
+        exp_dx = torch.softmax(logits_dx.float(), dim=-1) @ self.dx_values
+        exp_dyaw = torch.softmax(logits_yaw.float(), dim=-1) @ self.yaw_values
+
+        speed, a_long, a_lat = self.vehicle_state(obs)
+        mean_speed = exp_dx / self.dt
+        a_long_des = (mean_speed - speed) / self.dt
+        a_lat_des = mean_speed * exp_dyaw / self.dt
+        return (a_long_des - a_long) / self.dt, (a_lat_des - a_lat) / self.dt
+
+    def _bin_logits(self, target, bins, sigma):
+        dist = target[:, None] - bins[None]
+        if sigma > 0:
+            return torch.log_softmax(-0.5 * (dist / sigma) ** 2, dim=-1).clamp_min(self.log_floor)
+        nearest = dist.abs().argmin(dim=-1)
+        return torch.full_like(dist, self.log_floor).scatter_(1, nearest[:, None], 0.0)
+
+    def get_action_dist_logits(self, obs):
+        jerk_long_des, jerk_lat_des = self.desired_jerk(obs)
+        logits_long = self._bin_logits(jerk_long_des, self.jerk_long, self.sigma_long)
+        logits_lat = self._bin_logits(jerk_lat_des, self.jerk_lat, self.sigma_lat)
+        joint = logits_long[:, :, None] + logits_lat[:, None, :]  # Matches drive.h: a = long_idx * num_lat + lat_idx
+        return [joint.flatten(1)]
+
+    def dist(self, obs):
+        return [Categorical(logits=l) for l in self.get_action_dist_logits(obs)]
+
+    def forward(self, obs, deterministic=False):
+        (d,) = self.dist(obs)
+        return (d.logits.argmax(dim=-1) if deterministic else d.sample()).float()
+
+    def forward_eval(self, observations, state=None):
+        logits = self.get_action_dist_logits(observations)
+        return logits, torch.zeros(observations.shape[0], 1, device=observations.device)
+
+
+# Names accepted for BC models ("BaseBCPolicy" is the legacy name of BCPolicy)
+BC_MODELS = {"BCPolicy": BCPolicy, "BaseBCPolicy": BCPolicy, "BCMixerPolicy": BCMixerPolicy}
+
 
 class NaviPBoostedBCPolicy(BCPolicy):
     # Tells pufferl not to zero the PID target observations before the forward pass

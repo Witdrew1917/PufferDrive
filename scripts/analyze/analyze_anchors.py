@@ -30,7 +30,8 @@ import numpy as np
 import pandas as pd
 import torch
 
-from examples.train_bc_policy import BCPolicy, load_bc_policy, get_output_sizes
+from examples.train_bc_policy import load_bc_policy, get_output_sizes, predict_actions
+from pufferlib.ocean.torch import BCPolicy
 from pufferlib.pufferl import load_config, load_env
 from pufferlib.ocean.drive import binding
 
@@ -160,7 +161,7 @@ def rollout_bc_policy(
     for _ in range(episode_length):
         with torch.no_grad():
             obs_tensor = torch.as_tensor(obs, dtype=torch.float32, device=device)
-            actions = policy(obs_tensor, deterministic=deterministic)
+            actions = predict_actions(policy, obs_tensor, deterministic=deterministic)
 
         action_np = actions.cpu().numpy()
         # Ensure shape is (num_agents, action_dim)
