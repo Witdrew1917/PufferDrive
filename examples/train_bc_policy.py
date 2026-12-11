@@ -1139,6 +1139,9 @@ def train(
             global_step += 1
 
         scheduler.step()
+        current_lr = scheduler.get_last_lr()[0]
+
+
         avg_loss = np.mean(epoch_losses)
         last_train_loss = avg_loss
         last_train_accuracy = np.mean(epoch_accuracies)
@@ -1146,7 +1149,7 @@ def train(
         if avg_loss < best_avg_loss:
             best_avg_loss = avg_loss
 
-        wandb.log({"train/avg_loss": avg_loss, "train/best_avg_loss": best_avg_loss})
+        wandb.log({"train/avg_loss": avg_loss, "train/best_avg_loss": best_avg_loss, "train/lr": current_lr})
 
         # ------------------------------------------------------------------
         # Validation + patience-based early stopping
