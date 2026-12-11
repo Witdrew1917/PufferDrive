@@ -100,6 +100,10 @@ id       : (num_agents, num_rollouts, 81)
 * Finally, run:
   `python pufferlib/ocean/benchmark/evaluate_imported_trajectories.py --simulated-file my_rollouts.pkl`
 
+**Large exports**
+
+For large splits, `--simulated-file` also accepts a directory of `.npz` chunks (as written by the CAT-K `pufferdrive_export` script). Each chunk holds `x`, `y`, `z`, `heading` of shape `(n, num_rollouts, 81)` plus `id` and `scenario_id` of shape `(n,)`, with every scenario contained in a single chunk; `dones` is assumed all False. Chunks are read one at a time and only the evaluated agents are kept in memory.
+
 
 ## Useful links
 

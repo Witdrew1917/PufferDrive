@@ -1,4 +1,6 @@
+import os
 import sys
+import glob
 import pickle
 import numpy as np
 import pufferlib.pufferl as pufferl
@@ -24,6 +26,64 @@ def align_trajectories(simulated, ground_truth):
 
     sim_traj = {k: v[indices] for k, v in simulated.items()}
 
+    return sim_traj
+
+
+def load_aligned_chunks(chunk_dir, ground_truth):
+    """Gather the GT agents from a directory of .npz rollout chunks, in GT order.
+
+    Chunks are read one at a time, so memory scales with the number of GT agents rather than with
+    the size of the export. Each chunk holds x, y, z, heading [n, R, T], id [n] and scenario_id [n],
+    with every scenario fully contained in one chunk. If a scenario appears in several chunks
+    (e.g. padded duplicates across ranks), the first chunk in sorted order is used.
+    """
+    chunk_paths = sorted(glob.glob(os.path.join(chunk_dir, "*.npz")))
+    if not chunk_paths:
+        raise FileNotFoundError(f"No .npz chunks found in {chunk_dir}")
+    if not glob.glob(os.path.join(chunk_dir, "rank*.json")):
+        print("WARNING: no rank*.json completion marker found, the export may be incomplete.")
+
+    gt_ids = ground_truth["id"][:, 0]
+    gt_rows = {}
+    for row, (s_id, a_id) in enumerate(zip(ground_truth["scenario_id"][:, 0], gt_ids)):
+        gt_rows.setdefault(str(s_id), {})[int(a_id)] = row
+
+    num_agents_gt = len(gt_ids)
+    filled = np.zeros(num_agents_gt, dtype=bool)
+    claimed_scenarios = set()
+    sim_traj = None
+    for path in chunk_paths:
+        with np.load(path) as chunk:
+            src, dst, new_scenarios = [], [], set()
+            for k, (s_id, a_id) in enumerate(zip(chunk["scenario_id"], chunk["id"])):
+                s_id = str(s_id)
+                if s_id in claimed_scenarios or s_id not in gt_rows:
+                    continue
+                new_scenarios.add(s_id)
+                row = gt_rows[s_id].get(int(a_id))
+                if row is not None:
+                    src.append(k)
+                    dst.append(row)
+            claimed_scenarios |= new_scenarios
+            if not src:
+                continue
+            if sim_traj is None:
+                num_rollouts, num_steps = chunk["x"].shape[1:]
+                sim_traj = {
+                    key: np.zeros((num_agents_gt, num_rollouts, num_steps), dtype=np.float32)
+                    for key in ("x", "y", "z", "heading")
+                }
+            for key in ("x", "y", "z", "heading"):
+                sim_traj[key][dst] = chunk[key][src]
+            filled[dst] = True
+
+    if not filled.all():
+        print(f"{(~filled).sum()} agents present in the GT are missing in your simulation")
+        raise KeyError("An agent present in the GT is missing in your simulation")
+
+    sim_traj["id"] = gt_ids.astype(np.int32).reshape(-1, 1, 1)
+    sim_traj["scenario_id"] = ground_truth["scenario_id"][:, 0].reshape(-1, 1, 1)
+    sim_traj["dones"] = np.zeros(sim_traj["x"].shape, dtype=np.bool_)
     return sim_traj
 
 
@@ -80,19 +140,22 @@ def evaluate_trajectories(simulated_trajectory_file, args):
     print(f"Number of evaluated agents: {gt_trajectories['is_track_to_predict'].sum()}")
 
     print(f"Loading simulated trajectories from {simulated_trajectory_file}...")
-    with open(simulated_trajectory_file, "rb") as f:
-        sim_trajectories = pickle.load(f)
+    if os.path.isdir(simulated_trajectory_file):
+        sim_trajectories = load_aligned_chunks(simulated_trajectory_file, gt_trajectories)
+    else:
+        with open(simulated_trajectory_file, "rb") as f:
+            sim_trajectories = pickle.load(f)
 
-    num_agents_sim = sim_trajectories["x"].shape[0]
-    assert num_agents_sim >= num_agents_gt, (
-        "There is less agents in your simulation than in the GT, so the computation won't be valid"
-    )
+        num_agents_sim = sim_trajectories["x"].shape[0]
+        assert num_agents_sim >= num_agents_gt, (
+            "There is less agents in your simulation than in the GT, so the computation won't be valid"
+        )
 
-    if num_agents_sim > num_agents_gt:
-        print("If you are evaluating on a subset of your trajectories it is fine.")
-        print("\n Else, you should consider changing the value of MAX_AGENTS in drive.h and compile")
+        if num_agents_sim > num_agents_gt:
+            print("If you are evaluating on a subset of your trajectories it is fine.")
+            print("\n Else, you should consider changing the value of MAX_AGENTS in drive.h and compile")
 
-    sim_trajectories = align_trajectories(sim_trajectories, gt_trajectories)
+        sim_trajectories = align_trajectories(sim_trajectories, gt_trajectories)
 
     assert check_alignment(sim_trajectories, gt_trajectories), (
         "There might be an issue with the way you generated your data."
