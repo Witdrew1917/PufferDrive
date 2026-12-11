@@ -1039,7 +1039,8 @@ class PuffeRL:
 
         model_name = f"model_{self.config['env']}_{self.epoch:06d}.pt"
         model_path = os.path.join(path, model_name)
-        if os.path.exists(model_path):
+        # Track saves in memory: a file on disk may be a truncated leftover from a crashed run being resumed.
+        if getattr(self, "_last_saved_epoch", None) == self.epoch and os.path.exists(model_path):
             return model_path
 
         torch.save(
@@ -1047,8 +1048,9 @@ class PuffeRL:
                 "model_state_dict": self.uncompiled_policy.state_dict(),
                 "full_args": self.full_args,
             },
-            model_path,
+            model_path + ".tmp",
         )
+        os.replace(model_path + ".tmp", model_path)
 
         state = {
             "optimizer_state_dict": self.optimizer.state_dict(),
@@ -1075,7 +1077,22 @@ class PuffeRL:
             artifact.add_file(state_path)
             self.logger.wandb.run.log_artifact(artifact)
 
+        self._last_saved_epoch = self.epoch
         return model_path
+
+    def load_trainer_state(self, state):
+        """Restore optimizer, step counters and schedules from a trainer_state.pt dict."""
+        self.optimizer.load_state_dict(state["optimizer_state_dict"])
+        self.epoch = int(state["update"])
+        self.global_step = int(state["global_step"])
+        self.last_log_step = self.global_step
+        # The optimizer state already holds the annealed lr; CosineAnnealingLR steps recursively from it.
+        self.scheduler.last_epoch = self.epoch
+        self.scheduler._last_lr = [group["lr"] for group in self.optimizer.param_groups]
+        if self.config["anneal_lambda"] and self.epoch > 0:
+            self.lambda_weight = self.lambda_scheduler(self.epoch - 1)
+        self._last_saved_epoch = self.epoch
+        print(f"Resumed trainer state at epoch {self.epoch}, global_step {self.global_step}")
 
     def _export_to_bin(self):
         """Export latest checkpoint to .bin for rendering."""
@@ -1426,13 +1443,14 @@ class NeptuneLogger:
 
 
 class WandbLogger:
-    def __init__(self, args, load_id=None, resume="allow"):
+    def __init__(self, args, load_id=None, resume="allow", entity=None):
         import wandb
         from wandb.sdk.lib.runid import generate_id
 
         run_name = args.get("wandb_run_name", None)
         wandb.init(
             id=load_id or wandb.sdk.lib.runid.generate_id(),
+            entity=entity,
             name=run_name,
             project=args["wandb_project"],
             group=args["wandb_group"],
@@ -1461,8 +1479,65 @@ class WandbLogger:
         return f"{data_dir}/{model_file}"
 
 
+def _resume_checkpoint_candidates(data_dir, env_name, entity, project, run_id):
+    """Yield (model_path, state_path): local checkpoint first, then the latest wandb checkpoint artifact."""
+    local_dir = os.path.join(data_dir, f"{env_name}_{run_id}")
+    local_state = os.path.join(local_dir, "trainer_state.pt")
+    if os.path.exists(local_state):
+        try:
+            model_name = torch.load(local_state, map_location="cpu", weights_only=False)["model_name"]
+            yield os.path.join(local_dir, model_name), local_state
+        except Exception as e:
+            print(f"Local trainer state {local_state} unreadable ({e}); falling back to wandb")
+
+    import wandb
+
+    api = wandb.Api()
+    run = api.run("/".join(p for p in (entity, project, run_id) if p))
+    artifacts = [a for a in run.logged_artifacts() if a.type == "checkpoint"]
+    for artifact in sorted(artifacts, key=lambda a: a.metadata.get("epoch", -1), reverse=True):
+        root = artifact.download(root=os.path.join(data_dir, "resume_downloads", artifact.name.replace(":", "_")))
+        models = sorted(glob.glob(os.path.join(root, "model_*.pt")))
+        state = os.path.join(root, "trainer_state.pt")
+        if models and os.path.exists(state):
+            yield models[-1], state
+
+
+def _prepare_resume(env_name, args):
+    """Locate the latest usable checkpoint for args['resume_run'] and rebuild the run's config from it."""
+    entity, project, run_id = pufferlib.utils.parse_wandb_run_path(args["resume_run"])
+    project = project or args["wandb_project"]
+    data_dir = args["train"]["data_dir"]
+
+    for model_path, state_path in _resume_checkpoint_candidates(data_dir, env_name, entity, project, run_id):
+        try:
+            checkpoint = torch.load(model_path, map_location="cpu", weights_only=False)
+            state = torch.load(state_path, map_location="cpu", weights_only=False)
+        except Exception as e:
+            print(f"Skipping unreadable checkpoint {model_path} ({e})")
+            continue
+        break
+    else:
+        raise pufferlib.APIUsageError(f"No usable checkpoint found for run {run_id}")
+
+    print(f"Resuming run {run_id} from {model_path} (epoch {state['update']}, global_step {state['global_step']})")
+    saved_args = checkpoint.get("full_args")
+    if saved_args:
+        args = pufferlib.utils.merge_resume_args(saved_args, args, pufferlib.utils.cli_override_keys(sys.argv[1:]))
+    args["load_model_path"] = model_path
+    args["load_id"] = None
+    args["wandb"] = True
+    args["neptune"] = False
+    args["wandb_project"] = project
+    return args, {"entity": entity, "run_id": run_id, "trainer_state": state}
+
+
 def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     args = args or load_config(env_name)
+
+    resume = None
+    if args.get("resume_run"):
+        args, resume = _prepare_resume(env_name, args)
 
     # Assume TorchRun DDP is used if LOCAL_RANK is set
     if "LOCAL_RANK" in os.environ:
@@ -1497,13 +1572,17 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         model.forward_eval = policy.forward_eval
         policy = model.to(local_rank)
 
-    if args["neptune"]:
+    if resume is not None:
+        logger = WandbLogger(args, load_id=resume["run_id"], resume="must", entity=resume["entity"])
+    elif args["neptune"]:
         logger = NeptuneLogger(args)
     elif args["wandb"]:
         logger = WandbLogger(args)
 
     train_config = dict(**args["train"], env=env_name, eval=args.get("eval", {}))
     pufferl = PuffeRL(train_config, vecenv, policy, logger, full_args=args)
+    if resume is not None:
+        pufferl.load_trainer_state(resume["trainer_state"])
 
     all_logs = []
     while pufferl.global_step < train_config["total_timesteps"]:
@@ -2043,6 +2122,12 @@ def load_config(env_name, config_dir=None):
     parser.add_argument("--load-model-path", type=str, default=None, help="Path to a pretrained checkpoint")
     parser.add_argument(
         "--load-id", type=str, default=None, help="Kickstart/eval from from a finished Wandb/Neptune run"
+    )
+    parser.add_argument(
+        "--resume-run",
+        type=str,
+        default=None,
+        help="Resume training (weights, optimizer, step, config, wandb run) from entity/project/run_id or a wandb URL",
     )
     parser.add_argument(
         "--render-mode", type=str, default="auto", choices=["auto", "human", "ansi", "rgb_array", "raylib", "None"]

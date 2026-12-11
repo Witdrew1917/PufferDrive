@@ -1,3 +1,4 @@
+import copy
 import os
 import sys
 import glob
@@ -107,3 +108,48 @@ def run_wosac_eval_in_subprocess(config, logger, global_step):
         print(f"WOSAC evaluation ran out of memory. Skipping this evaluation: {e}")
     except Exception as e:
         print(f"Failed to run WOSAC evaluation: {type(e).__name__}: {e}")
+
+
+def parse_wandb_run_path(run_path):
+    """Return (entity, project, run_id) from 'entity/project/run_id', a wandb.ai URL, or a bare run id."""
+    path = run_path.strip().split("?")[0].split("#")[0].rstrip("/")
+    if "wandb.ai/" in path:
+        parts = path.split("wandb.ai/", 1)[1].split("/")
+        if len(parts) >= 4 and parts[2] == "runs":
+            return parts[0], parts[1], parts[3]
+        raise ValueError(f"Unrecognized wandb run URL: {run_path}")
+    parts = path.split("/")
+    if len(parts) == 3 and all(parts):
+        return tuple(parts)
+    if len(parts) == 1 and parts[0]:
+        return None, None, parts[0]
+    raise ValueError(f"Expected entity/project/run_id, a wandb run URL, or a run id, got: {run_path}")
+
+
+def cli_override_keys(argv):
+    """Dotted config keys explicitly passed on the command line (e.g. 'train.total_timesteps')."""
+    return {tok[2:].split("=", 1)[0].replace("-", "_") for tok in argv if tok.startswith("--")}
+
+
+def merge_resume_args(saved, current, overrides):
+    """Saved run config wins, except for keys missing from it and explicit CLI overrides."""
+    merged = copy.deepcopy(saved)
+
+    def fill_missing(dst, src):
+        for key, value in src.items():
+            if key not in dst:
+                dst[key] = copy.deepcopy(value)
+            elif isinstance(dst[key], dict) and isinstance(value, dict):
+                fill_missing(dst[key], value)
+
+    fill_missing(merged, current)
+    for dotted in overrides | {"resume_run", "load_model_path", "load_id", "local_rank"}:
+        src, dst = current, merged
+        *parents, leaf = dotted.split(".")
+        try:
+            for key in parents:
+                src, dst = src[key], dst.setdefault(key, {})
+            dst[leaf] = copy.deepcopy(src[leaf])
+        except (KeyError, TypeError):
+            continue
+    return merged

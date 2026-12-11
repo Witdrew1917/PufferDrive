@@ -1,7 +1,17 @@
 #!/bin/bash
 
-mode=${1:?"No mode specified (e.g. train)"}
-dataset=${2:?"No dataset specified (zbin or spicy)"}
+mode=${1:?"No mode specified (e.g. train, resume)"}
+if [[ "$mode" == resume ]]; then
+  run_path=${2:?"No wandb run specified (entity/project/run_id or run URL)"}
+  # Config (incl. map dirs) is restored from the checkpoint; extra args override it.
+  puffer_args=(train puffer_drive "--resume-run=$run_path")
+else
+  dataset=${2:?"No dataset specified (zbin or spicy)"}
+  puffer_args=("$mode" puffer_drive
+    --env.map-dir=/workspace/resources/drive/"$dataset"/training
+    --eval.map-dir=/workspace/resources/drive/"$dataset"/validation)
+fi
+puffer_args+=("${@:3}" --wandb --wandb-group=pufferdrive --tag="slurm-${SLURM_JOB_ID:-local-$$}")
 
 source "$(dirname "$0")/_git_state.sh" || exit 1
 zpuffer_snapshot || exit 1
@@ -30,6 +40,6 @@ singularity exec --nv \
   "$CONTAINER" \
   bash -c '
     /opt/pufferdrive-venv/bin/python setup.py build_ext --inplace --force &&
-      exec /opt/pufferdrive-venv/bin/python -m pufferlib.pufferl "$1" puffer_drive --env.map-dir=/workspace/resources/drive/"$3"/training --eval.map-dir=/workspace/resources/drive/"$3"/validation "${@:4}" --wandb --wandb-group=pufferdrive --tag="$2"
+      exec /opt/pufferdrive-venv/bin/python -m pufferlib.pufferl "$@"
   ' \
-  _ "$mode" "slurm-${SLURM_JOB_ID:-local-$$}" "${@:2}"
+  _ "${puffer_args[@]}"
