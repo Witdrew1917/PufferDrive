@@ -25,6 +25,7 @@ import torch
 from torch import Tensor
 import torch.nn.functional as F
 from torch.optim import Adam, AdamW
+from torch.optim.lr_scheduler import OneCycleLR
 from torch.utils.data import DataLoader, TensorDataset
 from torch.distributions.categorical import Categorical
 import numpy as np
@@ -74,15 +75,18 @@ NUM_MAPS_SWEEP = [67, 200, 1200, 12_000]  # 10 min, 30 min, 3 hr, 30 hr
 
 TRAIN_DEFAULTS = {
     "learning_rate": 1e-4,
-    "input_size": 128,
+    "input_size": 512,
     "hidden_size": 512,
     "batch_size": 2048,
-    "resample_every_n_epochs": 2,  # Resample after k full passes through the dataset
-    "epochs": 5000,
+    "resample_every_n_epochs": 1,  # Resample after k full passes through the dataset
+    "epochs": 10000,
     "num_maps": NUM_MAPS,
     "eval_frequency": 100,  # Validation dataset
     "val_patience": 100,  # Stop if val loss doesn't improve for this many eval checks
     "weight_decay": 1e-4,
+    "pct_start": 0.1,
+    "div_factor": 10,
+    "final_div_factor": 1e4,
 }
 
 AnyBCPolicy = Union[BCPolicy, BCMixerPolicy]
@@ -1002,6 +1006,10 @@ def train(
     eval_frequency = config.eval_frequency
     val_patience = config.val_patience
     weight_decay = config.weight_decay
+    pct_start = config.pct_start
+    div_factor = config.div_factor
+    final_div_factor = config.final_div_factor
+
 
     print(
         f"dynamics={dynamics_model}  lr={lr}  hidden={hidden_size}  num_maps={num_maps}  "
@@ -1037,6 +1045,16 @@ def train(
     wandb.log({"model/param_count": param_count})
 
     optimizer = AdamW(policy.parameters(), lr=lr, weight_decay=weight_decay)
+    scheduler = OneCycleLR(
+                optimizer,
+                max_lr=lr,
+                total_steps=epochs,
+                pct_start=pct_start,
+                div_factor=div_factor,
+                anneal_strategy="cos",
+                final_div_factor=final_div_factor,
+            )
+
 
     distiller = val_distiller = None
     if teacher_labels is not None:
@@ -1120,6 +1138,7 @@ def train(
 
             global_step += 1
 
+        scheduler.step()
         avg_loss = np.mean(epoch_losses)
         last_train_loss = avg_loss
         last_train_accuracy = np.mean(epoch_accuracies)
