@@ -35,6 +35,8 @@ def run_wosac_eval_in_subprocess(config, logger, global_step):
             config["env"],
             "--eval.wosac-realism-eval",
             "True",
+            "--eval.wosac-map-dir",
+            str(eval_config.get("wosac_map_dir", "resources/drive/binaries/wosac_val_clean")),
             "--eval.wosac-batch-size",
             str(eval_config.get("wosac_batch_size", 32)),
             "--eval.wosac-target-scenarios",

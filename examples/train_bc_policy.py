@@ -1290,6 +1290,7 @@ def parse_args():
     p.add_argument("--lr", type=float, default=None, help="Override learning_rate (catk uses 5e-5)")
     p.add_argument("--top-k", type=int, default=32, help="CAT-K: joint actions considered per step")
     p.add_argument("--max-dev", type=float, default=None, help="Drop samples further than this [m] from GT")
+    p.add_argument("--model", type=str, default="default", help="Which model to train")
 
     return parser.parse_args()
 

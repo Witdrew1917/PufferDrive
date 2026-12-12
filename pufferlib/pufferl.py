@@ -1625,7 +1625,7 @@ def eval(env_name, args=None, vecenv=None, policy=None):
     wosac_enabled = args["eval"]["wosac_realism_eval"]
 
     if wosac_enabled:
-        args["env"]["map_dir"] = args["eval"]["map_dir"]
+        args["env"]["map_dir"] = args["eval"]["wosac_map_dir"]
         dataset_name = args["env"]["map_dir"].split("/")[-1]
 
         print(f"Running WOSAC realism evaluation with {dataset_name} dataset.\n")

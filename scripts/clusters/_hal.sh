@@ -9,7 +9,8 @@ else
   dataset=${2:?"No dataset specified (zbin or spicy)"}
   puffer_args=("$mode" puffer_drive
     --env.map-dir=/workspace/resources/drive/"$dataset"/training
-    --eval.map-dir=/workspace/resources/drive/"$dataset"/validation)
+    --eval.map-dir=/workspace/resources/drive/"$dataset"/validation
+    --eval.wosac-map-dir=/workspace/resources/drive/"$dataset"/validation)
 fi
 puffer_args+=("${@:3}" --wandb --wandb-group=pufferdrive --tag="slurm-${SLURM_JOB_ID:-local-$$}")
 
