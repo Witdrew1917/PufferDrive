@@ -1,0 +1,8 @@
+# IL anchor
+models/anchors/bc_delta_local_460000maps_qcuf10u4.pt --policy-name=DifferentiatedBCPolicy --rnn-name=None --policy.hidden-size=512 --policy.input-size=128 --env.navigation=0 --env.dynamics-model=jerk --env.init-mode=create_only_controlled
+models/anchors/bc_delta_local_460000maps_qcuf10u4.pt --policy-name=BCPolicy --rnn-name=None --policy.hidden-size=512 --policy.input-size=128 --env.navigation=0 --env.dynamics-model=delta_local --env.init-mode=create_only_controlled
+
+# P controller
+laveno-chalmers-university-of-technology/pufferlib/u3kqoynk --env.sdc-controller=navi_pid --env.non-sdc-controller=navi_pid --env.dynamics-model=jerk --env.navigation=0 --env.init-mode=create_only_controlled
+laveno-chalmers-university-of-technology/pufferlib/mk05h2ui --env.sdc-controller=navi_pid --env.non-sdc-controller=navi_pid --env.dynamics-model=delta_local --env.navigation=0 --env.init-mode=create_only_controlled
+laveno-chalmers-university-of-technology/pufferlib/1pzuoxo2 --env.sdc-controller=navi_pid --env.non-sdc-controller=navi_pid --env.dynamics-model=delta_local --env.navigation=0 --env.init-mode=create_only_controlled
