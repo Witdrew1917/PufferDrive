@@ -1,8 +1,10 @@
 import os
 import sys
 import glob
+import json
 import pickle
 import numpy as np
+import pandas as pd
 import pufferlib.pufferl as pufferl
 from pufferlib.ocean.benchmark.evaluator import WOSACEvaluator
 
@@ -29,62 +31,77 @@ def align_trajectories(simulated, ground_truth):
     return sim_traj
 
 
-def load_aligned_chunks(chunk_dir, ground_truth):
-    """Gather the GT agents from a directory of .npz rollout chunks, in GT order.
+class ChunkedTrajectories:
+    """Simulated trajectories stored as a directory of .npz chunks, aligned to GT batches on demand.
 
-    Chunks are read one at a time, so memory scales with the number of GT agents rather than with
-    the size of the export. Each chunk holds x, y, z, heading [n, R, T], id [n] and scenario_id [n],
-    with every scenario fully contained in one chunk. If a scenario appears in several chunks
+    Each chunk holds x, y, z, heading [n, R, T], id [n] and scenario_id [n], with every scenario fully
+    contained in one chunk. Only the id/scenario_id columns are read up front, so memory scales with
+    the GT batch rather than with the size of the export. If a scenario appears in several chunks
     (e.g. padded duplicates across ranks), the first chunk in sorted order is used.
     """
-    chunk_paths = sorted(glob.glob(os.path.join(chunk_dir, "*.npz")))
-    if not chunk_paths:
-        raise FileNotFoundError(f"No .npz chunks found in {chunk_dir}")
-    if not glob.glob(os.path.join(chunk_dir, "rank*.json")):
-        print("WARNING: no rank*.json completion marker found, the export may be incomplete.")
 
-    gt_ids = ground_truth["id"][:, 0]
-    gt_rows = {}
-    for row, (s_id, a_id) in enumerate(zip(ground_truth["scenario_id"][:, 0], gt_ids)):
-        gt_rows.setdefault(str(s_id), {})[int(a_id)] = row
+    def __init__(self, chunk_dir):
+        chunk_paths = sorted(glob.glob(os.path.join(chunk_dir, "*.npz")))
+        if not chunk_paths:
+            raise FileNotFoundError(f"No .npz chunks found in {chunk_dir}")
+        if not glob.glob(os.path.join(chunk_dir, "rank*.json")):
+            print("WARNING: no rank*.json completion marker found, the export may be incomplete.")
 
-    num_agents_gt = len(gt_ids)
-    filled = np.zeros(num_agents_gt, dtype=bool)
-    claimed_scenarios = set()
-    sim_traj = None
-    for path in chunk_paths:
-        with np.load(path) as chunk:
-            src, dst, new_scenarios = [], [], set()
-            for k, (s_id, a_id) in enumerate(zip(chunk["scenario_id"], chunk["id"])):
-                s_id = str(s_id)
-                if s_id in claimed_scenarios or s_id not in gt_rows:
-                    continue
-                new_scenarios.add(s_id)
-                row = gt_rows[s_id].get(int(a_id))
-                if row is not None:
-                    src.append(k)
-                    dst.append(row)
-            claimed_scenarios |= new_scenarios
-            if not src:
-                continue
-            if sim_traj is None:
-                num_rollouts, num_steps = chunk["x"].shape[1:]
-                sim_traj = {
-                    key: np.zeros((num_agents_gt, num_rollouts, num_steps), dtype=np.float32)
-                    for key in ("x", "y", "z", "heading")
-                }
-            for key in ("x", "y", "z", "heading"):
-                sim_traj[key][dst] = chunk[key][src]
-            filled[dst] = True
+        self.chunk_paths = chunk_paths
+        self.rows = {}  # (scenario_id, agent_id) -> (chunk index, row in chunk)
+        seen = set()
+        for i_chunk, path in enumerate(chunk_paths):
+            with np.load(path) as chunk:
+                sids, ids = chunk["scenario_id"], chunk["id"]
+            new_scenarios = set(str(s) for s in np.unique(sids)) - seen
+            for row, (s_id, a_id) in enumerate(zip(sids, ids)):
+                if str(s_id) in new_scenarios:
+                    self.rows[(str(s_id), int(a_id))] = (i_chunk, row)
+            seen |= new_scenarios
+        print(f"Indexed {len(seen)} scenarios, {len(self.rows)} agents in {len(chunk_paths)} chunks")
 
-    if not filled.all():
-        print(f"{(~filled).sum()} agents present in the GT are missing in your simulation")
-        raise KeyError("An agent present in the GT is missing in your simulation")
+    def aligned(self, ground_truth):
+        gt_ids = ground_truth["id"][:, 0]
+        keys = [(str(s), int(a)) for s, a in zip(ground_truth["scenario_id"][:, 0], gt_ids)]
+        missing = [k for k in keys if k not in self.rows]
+        if missing:
+            print(f"{len(missing)} agents present in the GT are missing in your simulation, e.g. {missing[:3]}")
+            raise KeyError("An agent present in the GT is missing in your simulation")
 
-    sim_traj["id"] = gt_ids.astype(np.int32).reshape(-1, 1, 1)
-    sim_traj["scenario_id"] = ground_truth["scenario_id"][:, 0].reshape(-1, 1, 1)
-    sim_traj["dones"] = np.zeros(sim_traj["x"].shape, dtype=np.bool_)
-    return sim_traj
+        by_chunk = {}
+        for dst, key in enumerate(keys):
+            i_chunk, src = self.rows[key]
+            by_chunk.setdefault(i_chunk, ([], []))
+            by_chunk[i_chunk][0].append(src)
+            by_chunk[i_chunk][1].append(dst)
+
+        sim_traj = None
+        for i_chunk, (src, dst) in sorted(by_chunk.items()):
+            with np.load(self.chunk_paths[i_chunk]) as chunk:
+                if sim_traj is None:
+                    num_rollouts, num_steps = chunk["x"].shape[1:]
+                    sim_traj = {
+                        key: np.zeros((len(keys), num_rollouts, num_steps), dtype=np.float32)
+                        for key in ("x", "y", "z", "heading")
+                    }
+                for key in ("x", "y", "z", "heading"):
+                    sim_traj[key][dst] = chunk[key][src]
+
+        sim_traj["id"] = gt_ids.astype(np.int32).reshape(-1, 1, 1)
+        sim_traj["scenario_id"] = ground_truth["scenario_id"][:, 0].reshape(-1, 1, 1)
+        sim_traj["dones"] = np.zeros(sim_traj["x"].shape, dtype=np.bool_)
+        return sim_traj
+
+
+class PickledTrajectories:
+    """Simulated trajectories from a single pickle holding all agents."""
+
+    def __init__(self, path):
+        with open(path, "rb") as f:
+            self.trajectories = pickle.load(f)
+
+    def aligned(self, ground_truth):
+        return align_trajectories(self.trajectories, ground_truth)
 
 
 def check_alignment(simulated, ground_truth, tolerance=1e-4):
@@ -110,78 +127,91 @@ def check_alignment(simulated, ground_truth, tolerance=1e-4):
 def evaluate_trajectories(simulated_trajectory_file, args):
     """
     Evaluates pre-computed simulated trajectories against live ground truth from the environment.
+
+    Like the online WOSAC evaluation, scenarios are processed in batches of `eval.wosac_batch_size`
+    scenes, resampled from the first `eval.wosac_scenario_pool_size` maps of `eval.map_dir` until
+    `eval.wosac_target_scenarios` unique scenarios are covered or `eval.wosac_max_batches` is hit.
     """
     env_name = "puffer_drive"
-    args["env"]["map_dir"] = args["eval"]["map_dir"]
-    args["env"]["num_maps"] = args["eval"]["wosac_num_maps"]
-    dataset_name = args["env"]["map_dir"].split("/")[-1]
+    eval_cfg = args["eval"]
+    args["env"]["map_dir"] = eval_cfg["map_dir"]
+    dataset_name = args["env"]["map_dir"].rstrip("/").split("/")[-1]
 
-    print(f"Running WOSAC realism evaluation with {dataset_name} dataset. \n")
+    available_maps = len([f for f in os.listdir(args["env"]["map_dir"]) if f.endswith(".bin")])
+    num_maps = min(eval_cfg["wosac_scenario_pool_size"], available_maps)
+    num_target = min(eval_cfg["wosac_target_scenarios"], num_maps)
+    max_batches = eval_cfg.get("wosac_max_batches", 100)
 
-    backend = args["eval"]["backend"]
+    print(f"Running WOSAC realism evaluation with {dataset_name} dataset ({available_maps} maps).")
+    print(f"Scenario pool: {num_maps}, target unique scenarios: {num_target}, max batches: {max_batches}\n")
+
+    backend = eval_cfg["backend"]
     assert backend == "PufferEnv", "WOSAC evaluation only supports PufferEnv backend."
     args["vec"] = dict(backend=backend, num_envs=1)
 
-    args["env"]["init_mode"] = args["eval"]["wosac_init_mode"]
-    args["env"]["control_mode"] = args["eval"]["wosac_control_mode"]
-    args["env"]["init_steps"] = args["eval"]["wosac_init_steps"]
-    args["env"]["goal_behavior"] = args["eval"]["wosac_goal_behavior"]
-    args["env"]["goal_radius"] = args["eval"]["wosac_goal_radius"]
+    args["env"]["init_mode"] = eval_cfg["wosac_init_mode"]
+    args["env"]["control_mode"] = eval_cfg["wosac_control_mode"]
+    args["env"]["init_steps"] = eval_cfg["wosac_init_steps"]
+    args["env"]["goal_behavior"] = eval_cfg["wosac_goal_behavior"]
+    args["env"]["goal_radius"] = eval_cfg["wosac_goal_radius"]
+    args["env"]["num_agents"] = eval_cfg["wosac_batch_size"] * 10
+    args["env"]["num_maps"] = num_maps
+
+    print(f"Loading simulated trajectories from {simulated_trajectory_file}...")
+    if os.path.isdir(simulated_trajectory_file):
+        simulated = ChunkedTrajectories(simulated_trajectory_file)
+    else:
+        simulated = PickledTrajectories(simulated_trajectory_file)
 
     vecenv = pufferl.load_env(env_name, args)
     evaluator = WOSACEvaluator(args)
 
-    # Collect ground truth trajectories from the dataset
-    gt_trajectories = evaluator.collect_ground_truth_trajectories(vecenv)
-    num_agents_gt = gt_trajectories["x"].shape[0]
+    covered = set()
+    batch_results = []
+    for batch_idx in range(max_batches):
+        if batch_idx > 0:
+            vecenv.driver_env.resample_maps()
 
-    print(f"Number of scenarios: {len(np.unique(gt_trajectories['scenario_id']))}")
-    print(f"Number of controlled agents: {num_agents_gt}")
-    print(f"Number of evaluated agents: {gt_trajectories['is_track_to_predict'].sum()}")
-
-    print(f"Loading simulated trajectories from {simulated_trajectory_file}...")
-    if os.path.isdir(simulated_trajectory_file):
-        sim_trajectories = load_aligned_chunks(simulated_trajectory_file, gt_trajectories)
-    else:
-        with open(simulated_trajectory_file, "rb") as f:
-            sim_trajectories = pickle.load(f)
-
-        num_agents_sim = sim_trajectories["x"].shape[0]
-        assert num_agents_sim >= num_agents_gt, (
-            "There is less agents in your simulation than in the GT, so the computation won't be valid"
+        gt_trajectories = evaluator.collect_ground_truth_trajectories(vecenv)
+        sim_trajectories = simulated.aligned(gt_trajectories)
+        assert check_alignment(sim_trajectories, gt_trajectories), (
+            "There might be an issue with the way you generated your data."
         )
 
-        if num_agents_sim > num_agents_gt:
-            print("If you are evaluating on a subset of your trajectories it is fine.")
-            print("\n Else, you should consider changing the value of MAX_AGENTS in drive.h and compile")
-
-        sim_trajectories = align_trajectories(sim_trajectories, gt_trajectories)
-
-    assert check_alignment(sim_trajectories, gt_trajectories), (
-        "There might be an issue with the way you generated your data."
-    )
-
-    agent_state = vecenv.driver_env.get_global_agent_state()
-    road_edge_polylines = vecenv.driver_env.get_road_edge_polylines()
-
-    print("\n--- Computing WOSAC Metrics ---")
-    results = evaluator.compute_metrics(
-        gt_trajectories,
-        sim_trajectories,
-        agent_state,
-        road_edge_polylines,
-        args["eval"]["wosac_aggregate_results"],
-    )
-
-    if args["eval"]["wosac_aggregate_results"]:
-        import json
-
-        print("\n")
-        print("\n--- WOSAC METRICS START ---")
-        print(json.dumps(results, indent=4))
-        print("--- WOSAC METRICS END ---")
-
+        agent_state = vecenv.driver_env.get_global_agent_state()
+        road_edge_polylines = vecenv.driver_env.get_road_edge_polylines()
+        df_batch = evaluator.compute_metrics(
+            gt_trajectories, sim_trajectories, agent_state, road_edge_polylines, aggregate_results=False
+        )
+        batch_results.append(df_batch)
+        covered.update(str(s) for s in df_batch.index)
+        print(
+            f"Batch {batch_idx + 1}/{max_batches}: {len(df_batch)} scenarios, "
+            f"coverage {len(covered)}/{num_target} ({100 * len(covered) / num_target:.1f}%)"
+        )
+        if len(covered) >= num_target:
+            break
     vecenv.close()
+
+    if len(covered) < num_target:
+        print(f"WARNING: only {len(covered)}/{num_target} scenarios covered, increase --eval.wosac-max-batches")
+
+    # Rollouts are fixed per scenario, so a scenario sampled twice must only count once.
+    df = pd.concat(batch_results)
+    df = df[~df.index.duplicated(keep="first")]
+
+    if not eval_cfg["wosac_aggregate_results"]:
+        return df
+
+    results = df.mean().to_dict()
+    results["total_num_agents"] = df["num_agents_per_scene"].sum()
+    results["total_unique_scenarios"] = len(df)
+    results["realism_score_std"] = df["realism_meta_score"].std()
+    results = {k: v.item() if hasattr(v, "item") else v for k, v in results.items()}
+
+    print("\n--- WOSAC METRICS START ---")
+    print(json.dumps(results, indent=4))
+    print("--- WOSAC METRICS END ---")
     return results
 
 
