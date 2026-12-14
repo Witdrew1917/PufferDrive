@@ -697,6 +697,7 @@ struct Drive {
     float navi_pid_speed_limit_fraction;
     float navi_pid_default_speed;
     float navi_pid_speed_lookahead_distance;
+    float navi_pid_ff_curvature_cut_off;
     // Co-simulation (drive_cosim.h): an external simulator owns the world; background agents are not moved.
     int cosim_mode;
     int cosim_has_snapshot;

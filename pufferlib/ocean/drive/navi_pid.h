@@ -289,7 +289,7 @@ static NaviPIDAction navi_pid_action(Drive *env, int agent_idx, bool refresh_nav
                          env->navi_pid_heading_gain * heading_error;
         float feedback_limit = PID_MAX_LATERAL_ACCELERATION / fmaxf(speed * speed, 4.0f);
         float curvature =
-            clip(route_curvature, -0.5f, 0.5f) + clip(feedback, -feedback_limit, feedback_limit);
+            clip(route_curvature, -env->navi_pid_ff_curvature_cut_off, env->navi_pid_ff_curvature_cut_off) + clip(feedback, -feedback_limit, feedback_limit);
         float target = env->dynamics_model == CLASSIC ? navi_pid_classic_steering(curvature, agent->length)
                                                       : atanf(curvature * agent->wheelbase);
         float previous = env->dynamics_model == JERK ? agent->steering_angle : agent->navi_pid_steering;

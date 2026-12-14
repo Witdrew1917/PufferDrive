@@ -148,6 +148,7 @@ class Drive(pufferlib.PufferEnv):
         navi_pid_speed_limit_fraction=1.0,
         navi_pid_default_speed=9.0,
         navi_pid_speed_lookahead_distance=20.0,
+        navi_pid_ff_curvature_cut_off=0.5,
         goal_obs_dropout_prob=0.0,
         goal_visible_mode=0,
         reward_progress_navi=0.0,
@@ -238,12 +239,14 @@ class Drive(pufferlib.PufferEnv):
         self.navi_pid_speed_limit_fraction = float(navi_pid_speed_limit_fraction)
         self.navi_pid_default_speed = float(navi_pid_default_speed)
         self.navi_pid_speed_lookahead_distance = float(navi_pid_speed_lookahead_distance)
+        self.navi_pid_ff_curvature_cut_off = float(navi_pid_ff_curvature_cut_off)
         for name in (
             "navi_pid_speed_gain",
             "navi_pid_gap_position_gain",
             "navi_pid_gap_velocity_gain",
             "navi_pid_lateral_offset_gain",
             "navi_pid_heading_gain",
+            "navi_pid_ff_curvature_cut_off",
         ):
             value = getattr(self, name)
             if not math.isfinite(value) or value < 0.0:
@@ -504,6 +507,7 @@ class Drive(pufferlib.PufferEnv):
                 navi_pid_speed_limit_fraction=self.navi_pid_speed_limit_fraction,
                 navi_pid_default_speed=self.navi_pid_default_speed,
                 navi_pid_speed_lookahead_distance=self.navi_pid_speed_lookahead_distance,
+                navi_pid_ff_curvature_cut_off=self.navi_pid_ff_curvature_cut_off,
                 goal_obs_dropout_prob=self.goal_obs_dropout_prob,
                 goal_visible_mode=self.goal_visible_mode,
                 record_pid_anchor=self.record_pid_anchor,
@@ -641,6 +645,7 @@ class Drive(pufferlib.PufferEnv):
                 navi_pid_speed_limit_fraction=self.navi_pid_speed_limit_fraction,
                 navi_pid_default_speed=self.navi_pid_default_speed,
                 navi_pid_speed_lookahead_distance=self.navi_pid_speed_lookahead_distance,
+                navi_pid_ff_curvature_cut_off=self.navi_pid_ff_curvature_cut_off,
                 goal_obs_dropout_prob=self.goal_obs_dropout_prob,
                 goal_visible_mode=self.goal_visible_mode,
                 record_pid_anchor=self.record_pid_anchor,

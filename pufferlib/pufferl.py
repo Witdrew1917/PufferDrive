@@ -110,17 +110,46 @@ def _pid_action_logprob(targets, valid_targets, actions, num_bins, smearing, mas
 
 
 def _advantage_adaptive_regularization_weights(
-    adv, bc_logratio, pid_logratio, valid_pid_targets, prior_weights, temperature, ratio_clip
+    adv, bc_logratio, pid_logratio, valid_pid_targets,
+    prior_weights, temperature, ratio_clip
 ):
-    """Per-sample (bc, pid) KL weights: sum(prior) * softmax_e(log prior_e + clip(rho_e) * A / tau).
+    """Per-sample (bc, pid) KL weights using normalized importance ratios.
 
-    rho_e = pi_e(a|s) / pi_old(a|s) for the stored action, so rho_e * A estimates the advantage of
-    following expert e in that state. As tau -> inf this recovers the fixed prior weights.
+    alpha_e = rho_e / sum_j(rho_j)
+
+    rho_e = pi_e(a|s) / pi_old(a|s) for the stored action.
+
+    The normalized importance ratios preserve relative differences
+    between experts, even when both importance ratios are small.
+
+    As temperature -> inf, this recovers the fixed prior weights.
     """
     rho = torch.stack((bc_logratio, pid_logratio), dim=-1).clamp(max=math.log(ratio_clip)).exp()
-    scores = rho * adv.reshape(-1, 1) / temperature + prior_weights.clamp_min(1e-8).log()
-    available = torch.stack((torch.ones_like(valid_pid_targets), valid_pid_targets), dim=-1)
+    available = torch.stack( (torch.ones_like(valid_pid_targets), valid_pid_targets), dim=-1)
+    rho = rho.masked_fill(~available, 0.0)
+    relative_rho = rho / (rho.sum(dim=-1, keepdim=True) + 1e-8)
+    scores = (relative_rho * adv.reshape(-1, 1) / temperature + prior_weights.clamp_min(1e-8).log())
     return scores.masked_fill(~available, float("-inf")).softmax(dim=-1) * prior_weights.sum()
+
+def _logratio_adaptive_regularization_weights(
+    bc_logratio, pid_logratio, valid_pid_targets,
+    prior_weights, temperature, ratio_clip
+):
+    """Per-sample (bc, pid) KL weights using log importance ratios.
+
+    scores_e = log(prior_e) + log(rho_e) / temperature
+
+    rho_e = pi_e(a|s) / pi_old(a|s) for the stored action.
+
+    Uses relative policy compatibility to adaptively distribute
+    regularization between experts, independently of reward advantage.
+
+    As temperature -> inf, recovers the fixed prior weights.
+    """
+    logratios = torch.stack((bc_logratio, pid_logratio), dim=-1).clamp(max=math.log(ratio_clip))
+    available = torch.stack((torch.ones_like(valid_pid_targets), valid_pid_targets), dim=-1)
+    scores = (logratios / temperature + prior_weights.clamp_min(1e-8).log())
+    return scores.masked_fill(~available, float("-inf")) .softmax(dim=-1) * prior_weights.sum()
 
 
 class PuffeRL:
@@ -296,6 +325,7 @@ class PuffeRL:
         self.vecenv = vecenv
         self.extra_value_components = getattr(vecenv.driver_env, "extra_value_components", 0)
         self.adaptive_weight_reg = config.get("adaptive_weight_reg", False)
+
         self.adaptive_reg_stabilization_constant = config.get("adaptive_reg_stabilization_constant", 0.0)
         self.epoch = 0
         self.global_step = 0
@@ -328,13 +358,18 @@ class PuffeRL:
         self.adv_adaptive_weight_reg = config.get("adv_adaptive_weight_reg", False)
         self.adv_adaptive_temperature = float(config.get("adv_adaptive_temperature", 1.0))
         self.adv_adaptive_ratio_clip = float(config.get("adv_adaptive_ratio_clip", 10.0))
-        if self.adv_adaptive_weight_reg:
+        self.log_adaptive_weight_reg = config.get("log_adaptive_weight_reg", False)
+        self.log_adaptive_temperature = float(config.get("log_adaptive_temperature", 1.0))
+        self.log_adaptive_ratio_clip = float(config.get("log_adaptive_ratio_clip", 10.0))
+        if self.adv_adaptive_weight_reg or self.log_adaptive_weight_reg:
             if not joint:
-                raise pufferlib.APIUsageError("adv_adaptive_weight_reg requires reg_mode = kl_joint_anchor")
+                raise pufferlib.APIUsageError("adv_adaptive_weight_reg (or log_adaptive_weight_reg) requires reg_mode = kl_joint_anchor")
             if self.adaptive_weight_reg:
-                raise pufferlib.APIUsageError("adv_adaptive_weight_reg and adaptive_weight_reg are mutually exclusive")
+                raise pufferlib.APIUsageError("adv_adaptive_weight_reg (or log_adaptive_weight_reg) and adaptive_weight_reg are mutually exclusive")
             if self.adv_adaptive_temperature <= 0 or self.adv_adaptive_ratio_clip <= 0:
                 raise pufferlib.APIUsageError("adv_adaptive_temperature and adv_adaptive_ratio_clip must be > 0")
+            if self.log_adaptive_temperature <= 0 or self.log_adaptive_ratio_clip <= 0:
+                raise pufferlib.APIUsageError("log_adaptive_temperature and log_adaptive_ratio_clip must be > 0")
             # Fixed lambdas act as priors; the per-sample weights overwrite kl_*_weight each minibatch
             self.kl_prior_weights = torch.stack((self.kl_bc_weight, self.kl_pid_weight))
         raw_policy = getattr(self.uncompiled_policy, "module", self.uncompiled_policy)  # unwrap DDP
@@ -679,7 +714,7 @@ class PuffeRL:
                 anchor_obs = mb_obs.reshape(-1, *self.vecenv.single_observation_space.shape)
                 targets = anchor_obs[:, self.pid_target_slice].long()
                 valid_targets = (targets >= 0).all(dim=-1) & mb_masks.reshape(-1).bool()
-                if self.adv_adaptive_weight_reg:
+                if self.adv_adaptive_weight_reg or self.log_adaptive_weight_reg:
                     with torch.no_grad():
                         pid_logratio = _pid_action_logprob(
                             targets,
@@ -748,6 +783,29 @@ class PuffeRL:
                             self.kl_prior_weights,
                             self.adv_adaptive_temperature,
                             self.adv_adaptive_ratio_clip,
+                        )
+                        self.kl_bc_weight = adv_weights[:, 0]
+                        self.kl_pid_weight = adv_weights[:, 1]
+                        self.data["data/lambda_bc"] = _masked_mean(self.kl_bc_weight, mb_masks).item()
+                        self.data["data/lambda_pid"] = (
+                            (self.kl_pid_weight * valid_targets).sum() / valid_targets.sum().clamp_min(1)
+                        ).item()
+
+                if self.log_adaptive_weight_reg:
+                    with torch.no_grad():
+                        # Masked heads use the policy's own log-prob so they drop out of the log-ratio
+                        bc_head_logprobs = _head_action_logprobs(anchor_logits_list, mb_actions)
+                        if self.bc_masked_heads:
+                            masked = list(self.bc_masked_heads)
+                            bc_head_logprobs[:, masked] = _head_action_logprobs(logits, mb_actions)[:, masked]
+                        bc_logprob = bc_head_logprobs.sum(-1)
+                        adv_weights = _logratio_adaptive_regularization_weights(
+                            bc_logprob - mb_logprobs.reshape(-1),
+                            pid_logratio,
+                            valid_targets,
+                            self.kl_prior_weights,
+                            self.log_adaptive_temperature,
+                            self.log_adaptive_ratio_clip,
                         )
                         self.kl_bc_weight = adv_weights[:, 0]
                         self.kl_pid_weight = adv_weights[:, 1]
