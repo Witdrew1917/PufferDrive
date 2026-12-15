@@ -1,0 +1,2 @@
+# baseline (trained by Dapne)
+"/workspaces/$USER/PufferDrive/models/baselines/reg_delta_50k_maps_anchor_200_maps.pt"

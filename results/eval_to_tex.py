@@ -73,6 +73,7 @@ def main(argv=None):
     parser.add_argument("-o", "--output", type=Path, help="Output .tex file (default: CSV path with .tex extension)")
     parser.add_argument("--all-metrics", action="store_true", help="Include all available evaluation metrics")
     parser.add_argument("--precision", type=int, default=3, help="Decimal places for means (default: 3)")
+    parser.add_argument("--mode", help="Only include rows with this mode (e.g. sp_val)")
     args = parser.parse_args(argv)
     if not 0 <= args.precision <= 15:
         parser.error("--precision must be between 0 and 15")
@@ -81,6 +82,11 @@ def main(argv=None):
         parser.error("output must not overwrite the input CSV")
     try:
         identities, metrics, groups = read_summary(args.csv, args.all_metrics)
+        if args.mode is not None:
+            mode_index = identities.index("mode")
+            groups = {key: group for key, group in groups.items() if key[mode_index] == args.mode}
+            if not groups:
+                raise ValueError(f"no rows found for mode {args.mode!r}")
         output.write_text(wosac_to_tex.render_table(identities, metrics, groups, args.precision), encoding="utf-8")
     except (OSError, ValueError, csv.Error) as error:
         parser.exit(1, f"error: {error}\n")
