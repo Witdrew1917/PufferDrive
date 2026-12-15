@@ -124,10 +124,9 @@ def _advantage_adaptive_regularization_weights(
 
     As temperature -> inf, this recovers the fixed prior weights.
     """
-    rho = torch.stack((bc_logratio, pid_logratio), dim=-1).clamp(max=math.log(ratio_clip)).exp()
+    logratios = torch.stack((bc_logratio, pid_logratio), dim=-1).clamp(max=math.log(ratio_clip))
     available = torch.stack( (torch.ones_like(valid_pid_targets), valid_pid_targets), dim=-1)
-    rho = rho.masked_fill(~available, 0.0)
-    relative_rho = rho / (rho.sum(dim=-1, keepdim=True) + 1e-8)
+    relative_rho = logratios.masked_fill(~available, float("-inf")).softmax(dim=-1)
     scores = (relative_rho * adv.reshape(-1, 1) / temperature + prior_weights.clamp_min(1e-8).log())
     return scores.masked_fill(~available, float("-inf")).softmax(dim=-1) * prior_weights.sum()
 
@@ -146,6 +145,7 @@ def _logratio_adaptive_regularization_weights(
 
     As temperature -> inf, recovers the fixed prior weights.
     """
+    breakpoint()
     logratios = torch.stack((bc_logratio, pid_logratio), dim=-1).clamp(max=math.log(ratio_clip))
     available = torch.stack((torch.ones_like(valid_pid_targets), valid_pid_targets), dim=-1)
     scores = (logratios / temperature + prior_weights.clamp_min(1e-8).log())
