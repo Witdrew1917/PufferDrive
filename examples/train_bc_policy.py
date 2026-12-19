@@ -662,6 +662,25 @@ def evaluate(policy, dataloader, device, bin_tolerance=5, distiller=None):
     }
 
 
+class _StackedActionPolicy:
+    """Adapts a BC policy for WOSACEvaluator's bc_policy mode, which calls
+    `policy(obs, deterministic=True)` and expects a single tensor of shape
+    (num_agents, num_heads). BCPolicy/BCMixerPolicy.forward() instead returns a
+    *list* of per-head tensors whenever the action space has more than one head
+    (e.g. the default delta_local dynamics model's [dx, dy, yaw] heads) — this
+    wrapper stacks that list into the single tensor the evaluator expects.
+    """
+
+    def __init__(self, policy):
+        self.policy = policy
+
+    def __call__(self, obs, deterministic=False):
+        actions = self.policy(obs, deterministic=deterministic)
+        if isinstance(actions, (list, tuple)):
+            actions = torch.stack(actions, dim=-1)
+        return actions
+
+
 def run_wosac_eval(policy, wosac_vecenv, wosac_evaluator, wosac_args):
     """Run one periodic WOSAC realism check against the BC policy and log results to wandb.
 
@@ -673,7 +692,7 @@ def run_wosac_eval(policy, wosac_vecenv, wosac_evaluator, wosac_args):
         wosac_vecenv.driver_env.resample_maps()  # fresh scenarios each check
         gt_trajectories = wosac_evaluator.collect_ground_truth_trajectories(wosac_vecenv)
         simulated_trajectories = wosac_evaluator.collect_simulated_trajectories(
-            args=wosac_args, puffer_env=wosac_vecenv, policy=policy
+            args=wosac_args, puffer_env=wosac_vecenv, policy=_StackedActionPolicy(policy)
         )
         agent_state = wosac_vecenv.driver_env.get_global_agent_state()
         road_edge_polylines = wosac_vecenv.driver_env.get_road_edge_polylines()
