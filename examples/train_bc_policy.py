@@ -80,7 +80,7 @@ NUM_MAPS_SWEEP = [67, 200, 1200, 12_000]  # 10 min, 30 min, 3 hr, 30 hr
 
 TRAIN_DEFAULTS = {
     "learning_rate": 1e-4,
-    "input_size": 512,
+    "input_size": 128,
     "hidden_size": 512,
     "batch_size": 2048,
     "resample_every_n_epochs": 1,  # Resample after k full passes through the dataset
@@ -98,7 +98,7 @@ TRAIN_DEFAULTS = {
 # smaller/cheaper than pufferlib/config/ocean/drive.ini's wosac_* defaults, which target
 # thorough standalone WOSAC evaluation runs rather than frequent in-the-loop checks.
 WOSAC_FAST_DEFAULTS = {
-    "wosac_map_dir": "resources/drive/binaries/wosac_val_clean",
+    "wosac_map_dir": "/spicy/validation",
     "wosac_batch_size": 16,
     "wosac_target_scenarios": 16,
     "wosac_scenario_pool_size": 2000,
