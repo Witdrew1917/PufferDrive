@@ -4,10 +4,13 @@ r"""Summarize a WOSAC CSV as a LaTeX tabular.
     python scripts/analyze/wosac_to_tex.py results/goal_dropout_wosac.csv -o table.tex --all-metrics
 
 The default output is written next to the CSV with a .tex extension. Metrics are
-unweighted means and population standard deviations across CSV rows, not
-agent-weighted; repeated scenario IDs are included. Empty/NaN values are excluded.
-Older CSVs without entry_id are separated by contiguous run blocks; adjacent
-entries for the same run cannot be distinguished. The generated
+unweighted means across CSV rows, not agent-weighted; repeated scenario IDs are
+included. Empty/NaN values are excluded. The statistic shown after \pm is
+controlled by --error-stat: "std" (population standard deviation, default),
+"variance" (population variance), or "sem" (standard error of the mean,
+std(ddof=1)/sqrt(n); matches Table 9 in the paper, which aggregates over ~10k
+scenes). Older CSVs without entry_id are separated by contiguous run blocks;
+adjacent entries for the same run cannot be distinguished. The generated
 tabular uses only standard LaTeX commands and can be included with \input.
 """
 
@@ -122,7 +125,22 @@ def read_summary(
     return identities, metrics, groups
 
 
-def render_table(identities, metrics, groups, precision):
+ERROR_STATS = ("std", "variance", "sem")
+
+
+def compute_error_stat(values, error_stat):
+    """Return the spread statistic shown after the mean for an array of per-scene values."""
+    if error_stat == "sem":
+        n = values.size
+        if n < 2:
+            return float("nan")
+        return float(values.std(ddof=1) / math.sqrt(n))
+    if error_stat == "variance":
+        return float(values.var(ddof=0))
+    return float(values.std(ddof=0))
+
+
+def render_table(identities, metrics, groups, precision, error_stat="std"):
     visible = [column for column in identities if column != "checkpoint"]
     if "run_path" not in visible and "checkpoint" in identities:
         visible.insert(0, "checkpoint")
@@ -142,7 +160,8 @@ def render_table(identities, metrics, groups, precision):
             values = group["values"][metric]
             if values:
                 values = np.asarray(values)
-                cells.append(f"${float(values.mean()):.{precision}f} \\pm {float(values.var(ddof=1)):.{precision}f}$")
+                error = compute_error_stat(values, error_stat)
+                cells.append(f"${float(values.mean()):.{precision}f} \\pm {error:.{precision}f}$")
             else:
                 cells.append(r"$\mbox{--}$")
         rows.append(cells)
@@ -162,6 +181,12 @@ def main(argv=None):
     parser.add_argument("-o", "--output", type=Path, help="Output .tex file (default: CSV path with .tex extension)")
     parser.add_argument("--all-metrics", action="store_true", help="Include agent count and all likelihood metrics")
     parser.add_argument("--precision", type=int, default=3, help="Decimal places for means (default: 3)")
+    parser.add_argument(
+        "--error-stat",
+        choices=ERROR_STATS,
+        default="std",
+        help="Statistic shown after \\pm: population std (default), population variance, or SEM (std/sqrt(n))",
+    )
     args = parser.parse_args(argv)
     if not 0 <= args.precision <= 15:
         parser.error("--precision must be between 0 and 15")
@@ -170,7 +195,9 @@ def main(argv=None):
         parser.error("output must not overwrite the input CSV")
     try:
         identities, metrics, groups = read_summary(args.csv, args.all_metrics)
-        output.write_text(render_table(identities, metrics, groups, args.precision), encoding="utf-8")
+        output.write_text(
+            render_table(identities, metrics, groups, args.precision, args.error_stat), encoding="utf-8"
+        )
     except (OSError, ValueError, csv.Error) as error:
         parser.exit(1, f"error: {error}\n")
     print(f"Wrote {output}")

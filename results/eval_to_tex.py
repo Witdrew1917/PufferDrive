@@ -4,11 +4,14 @@ r"""Summarize a non-WOSAC evaluation CSV as a LaTeX tabular.
     python scripts/analyze/eval_to_tex.py results/goal_dropout.csv -o table.tex --all-metrics
 
 Each row groups an evaluation entry and its metadata by dataset and mode.
-Metrics are unweighted means and population standard deviations of CSV rows (scenes).
-Repeated scenes are included separately. Empty/NaN values are excluded; a
-metric with no values is shown as "--". Even with --all-metrics, delta_v_max
-is a mean of scene-level maxima, not a global maximum. The generated tabular
-uses only standard LaTeX commands and can be included with \input.
+Metrics are unweighted means of CSV rows (scenes). Repeated scenes are included
+separately. Empty/NaN values are excluded; a metric with no values is shown as
+"--". Even with --all-metrics, delta_v_max is a mean of scene-level maxima, not
+a global maximum. The statistic shown after \pm is controlled by --error-stat:
+"std" (population standard deviation, default), "variance" (population
+variance), or "sem" (standard error of the mean, std(ddof=1)/sqrt(n); matches
+Table 9 in the paper). The generated tabular uses only standard LaTeX commands
+and can be included with \input.
 """
 
 import argparse
@@ -73,6 +76,12 @@ def main(argv=None):
     parser.add_argument("-o", "--output", type=Path, help="Output .tex file (default: CSV path with .tex extension)")
     parser.add_argument("--all-metrics", action="store_true", help="Include all available evaluation metrics")
     parser.add_argument("--precision", type=int, default=3, help="Decimal places for means (default: 3)")
+    parser.add_argument(
+        "--error-stat",
+        choices=wosac_to_tex.ERROR_STATS,
+        default="std",
+        help="Statistic shown after \\pm: population std (default), population variance, or SEM (std/sqrt(n))",
+    )
     parser.add_argument("--mode", help="Only include rows with this mode (e.g. sp_val)")
     args = parser.parse_args(argv)
     if not 0 <= args.precision <= 15:
@@ -87,7 +96,10 @@ def main(argv=None):
             groups = {key: group for key, group in groups.items() if key[mode_index] == args.mode}
             if not groups:
                 raise ValueError(f"no rows found for mode {args.mode!r}")
-        output.write_text(wosac_to_tex.render_table(identities, metrics, groups, args.precision), encoding="utf-8")
+        output.write_text(
+            wosac_to_tex.render_table(identities, metrics, groups, args.precision, args.error_stat),
+            encoding="utf-8",
+        )
     except (OSError, ValueError, csv.Error) as error:
         parser.exit(1, f"error: {error}\n")
     print(f"Wrote {output}")

@@ -423,14 +423,24 @@ def build_wosac_env_args(dynamics_model):
 _cumulative_unique_hashes: set = set()
 
 
-def load_data(driver_env, distiller=None):
+def load_data(driver_env, distiller=None, min_step=0):
     driver_env.resample_maps()
     total_samples, unique_samples = driver_env._prepare_human_data()
+
+    if min_step > 0:
+        keep = driver_env.expert_sample_index["t"] >= min_step
+        driver_env.expert_observations_full = driver_env.expert_observations_full[keep]
+        driver_env.expert_actions_discrete = driver_env.expert_actions_discrete[keep]
+        driver_env.expert_sample_index = {k: v[keep] for k, v in driver_env.expert_sample_index.items()}
 
     obs_np = driver_env.expert_observations_full.numpy()
     act_np = driver_env.expert_actions_discrete.numpy()
     batch_hashes = {driver_env._hash_pair(obs_np[i], act_np[i]) for i in range(len(obs_np))}
     _cumulative_unique_hashes.update(batch_hashes)
+
+    if min_step > 0:
+        # Counts above are pre-filter; report what's actually kept for training.
+        total_samples, unique_samples = len(obs_np), len(batch_hashes)
 
     print(
         f"Resampled: {total_samples} samples ({unique_samples} unique, {len(_cumulative_unique_hashes)} cumulative unique)"
@@ -1113,6 +1123,7 @@ def train(
     tau: float = 1.0,
     topk: int = 64,
     t_min: int = None,
+    min_step: int = 0,
     model = BCPolicy,
     seed: int = 1337,
     wosac_eval: bool = False,
@@ -1143,6 +1154,7 @@ def train(
             "dynamics_model": dynamics_model,
             "output_sizes": output_sizes,
             "seed": seed,
+            "min_step": min_step,
             **teacher_config,
         },
     )
@@ -1231,13 +1243,13 @@ def train(
         val_distiller = Distiller(teacher_val_labels or teacher_labels, **kw).to(device)
 
     # Train data
-    dataset = load_data(driver_env, distiller)
+    dataset = load_data(driver_env, distiller, min_step=min_step)
     minibatches = len(dataset) // batch_size
     dataloader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
     data_iter = iter(dataloader)
 
     # Validation data
-    val_dataset = load_data(val_driver_env, val_distiller)
+    val_dataset = load_data(val_driver_env, val_distiller, min_step=min_step)
     val_dataloader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
 
     best_avg_loss = float("inf")
@@ -1257,7 +1269,7 @@ def train(
 
     for epoch in range(epochs):
         if epoch > 0 and epoch % resample_every == 0:
-            dataset = load_data(driver_env, distiller)
+            dataset = load_data(driver_env, distiller, min_step=min_step)
             dataloader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
             data_iter = iter(dataloader)
 
@@ -1470,6 +1482,12 @@ def parse_args():
             p.add_argument("--tau", type=float, default=1.0, help="Teacher softmax temperature")
             p.add_argument("--topk", type=int, default=64, help="Teacher tokens kept per step")
             p.add_argument("--t-min", type=int, default=None, help="First step using teacher labels")
+            p.add_argument(
+                "--min-step",
+                type=int,
+                default=0,
+                help="Drop expert samples with t < min-step from BC training/validation (e.g. SMART's unreliable window)",
+            )
             p.add_argument("--model", type=str, default="default", help="Which model to train")
         if name == "multi":
             p.add_argument("--map-dir", type=str, default=None, help="Override map_dir for all runs")
@@ -1512,6 +1530,7 @@ if __name__ == "__main__":
             tau=args.tau,
             topk=args.topk,
             t_min=args.t_min,
+            min_step=args.min_step,
             model=BCMixerPolicy if args.model == "BCMixerPolicy" else BCPolicy,
             seed=args.seed,
             wosac_eval=args.wosac_eval,
