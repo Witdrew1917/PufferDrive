@@ -14,10 +14,14 @@ Usage:
     # CAT-K closed-loop finetuning of a BC checkpoint (delta_local only)
     python examples/train_bc_policy.py finetune --ckpt models/anchors/bc_delta_local_1200maps_06r119vy.pt \
         --num-maps 1200 --lr 5e-5 --top-k 32
+
+    # With periodic WOSAC realism evaluation during training
+    python examples/train_bc_policy.py train --wosac-eval --wosac-eval-frequency 500
 """
 
 import argparse
 import os
+import random
 from types import SimpleNamespace
 from typing import Union
 import wandb
@@ -47,6 +51,7 @@ from pufferlib.ocean.torch import (
     YAW_VALUES,
 )
 from pufferlib.ocean.smart.utils import cal_polygon_contour, transform_to_global
+from pufferlib.ocean.benchmark.evaluator import WOSACEvaluator
 
 CHECKPOINT_PATH = "models/anchors"
 os.makedirs(CHECKPOINT_PATH, exist_ok=True)
@@ -79,7 +84,7 @@ TRAIN_DEFAULTS = {
     "hidden_size": 512,
     "batch_size": 2048,
     "resample_every_n_epochs": 1,  # Resample after k full passes through the dataset
-    "epochs": 10000,
+    "epochs": 5000,
     "num_maps": NUM_MAPS,
     "eval_frequency": 100,  # Validation dataset
     "val_patience": 100,  # Stop if val loss doesn't improve for this many eval checks
@@ -89,7 +94,44 @@ TRAIN_DEFAULTS = {
     "final_div_factor": 1e4,
 }
 
+# Scenario/rollout scale for periodic WOSAC checks during BC training. Deliberately much
+# smaller/cheaper than pufferlib/config/ocean/drive.ini's wosac_* defaults, which target
+# thorough standalone WOSAC evaluation runs rather than frequent in-the-loop checks.
+WOSAC_FAST_DEFAULTS = {
+    "wosac_map_dir": "resources/drive/binaries/wosac_val_clean",
+    "wosac_batch_size": 16,
+    "wosac_target_scenarios": 16,
+    "wosac_scenario_pool_size": 2000,
+    "wosac_num_rollouts": 8,
+    "wosac_init_steps": 10,
+    "wosac_goal_behavior": 2,
+    "wosac_goal_radius": 1.0,
+    "wosac_control_mode": "control_wosac",
+    "wosac_init_mode": "create_all_valid",
+}
+
 AnyBCPolicy = Union[BCPolicy, BCMixerPolicy]
+
+# ---------------------------------------------------------------------------
+# Reproducibility
+# ---------------------------------------------------------------------------
+
+
+def seed_everything(seed: int):
+    """Seed every RNG this script touches so identical configs produce identical runs.
+
+    Note: driver_env's own map sampling (binding.shared / rand()) already defaults to a
+    fixed seed and is deterministic run-to-run; this only needs to cover the Python/torch
+    side (policy weight init, DataLoader shuffling, etc.).
+    """
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+    torch.use_deterministic_algorithms(True, warn_only=True)
+
 
 # ---------------------------------------------------------------------------
 # Checkpoint helpers
@@ -351,6 +393,33 @@ def build_env_args(dynamics_model, num_maps):
     return args
 
 
+def build_wosac_env_args(dynamics_model):
+    """Env config for periodic WOSAC realism checks: requires control_wosac/create_all_valid
+    and the PufferEnv vec backend (WOSAC evaluation does not support other backends)."""
+    wosac = WOSAC_FAST_DEFAULTS
+    args = load_config("puffer_drive")
+    args["vec"]["backend"] = "PufferEnv"
+    args["vec"]["num_envs"] = 1
+    args["env"]["dynamics_model"] = dynamics_model
+    args["base"]["rnn_name"] = "none"
+    args["env"]["map_dir"] = wosac["wosac_map_dir"]
+    args["env"]["num_maps"] = wosac["wosac_scenario_pool_size"]
+    args["env"]["num_agents"] = wosac["wosac_batch_size"] * 10
+    args["env"]["control_mode"] = wosac["wosac_control_mode"]
+    args["env"]["init_mode"] = wosac["wosac_init_mode"]
+    args["env"]["init_steps"] = wosac["wosac_init_steps"]
+    args["env"]["goal_behavior"] = wosac["wosac_goal_behavior"]
+    args["env"]["goal_radius"] = wosac["wosac_goal_radius"]
+    args["env"]["episode_length"] = 91
+    args["eval"] = {**args.get("eval", {}), **wosac}
+    args["train"] = {
+        **args.get("train", {}),
+        "device": "cuda" if torch.cuda.is_available() else "cpu",
+        "use_rnn": False,
+    }
+    return args
+
+
 _cumulative_unique_hashes: set = set()
 
 
@@ -593,6 +662,33 @@ def evaluate(policy, dataloader, device, bin_tolerance=5, distiller=None):
     }
 
 
+def run_wosac_eval(policy, wosac_vecenv, wosac_evaluator, wosac_args):
+    """Run one periodic WOSAC realism check against the BC policy and log results to wandb.
+
+    Non-fatal: any failure is caught and logged as a warning so a WOSAC hiccup never aborts
+    the main BC training loop. Returns the scalar realism_meta_score, or None on failure.
+    """
+    try:
+        policy.eval()
+        wosac_vecenv.driver_env.resample_maps()  # fresh scenarios each check
+        gt_trajectories = wosac_evaluator.collect_ground_truth_trajectories(wosac_vecenv)
+        simulated_trajectories = wosac_evaluator.collect_simulated_trajectories(
+            args=wosac_args, puffer_env=wosac_vecenv, policy=policy
+        )
+        agent_state = wosac_vecenv.driver_env.get_global_agent_state()
+        road_edge_polylines = wosac_vecenv.driver_env.get_road_edge_polylines()
+        wosac_results = wosac_evaluator.compute_metrics(
+            gt_trajectories, simulated_trajectories, agent_state, road_edge_polylines, aggregate_results=True
+        )
+        wandb.log({"wosac/" + k: v for k, v in wosac_results.items()})
+        return float(wosac_results["realism_meta_score"])
+    except Exception as e:
+        print(f"WOSAC eval failed (non-fatal): {e}")
+        return None
+    finally:
+        policy.train()
+
+
 def record_rollout_video(policy, dynamics_model, device, video_dir="bc_eval_videos"):
     """Run one closed-loop rollout with headless rendering and log an mp4 per map to wandb."""
     import glob
@@ -719,7 +815,12 @@ def finetune(
     top_k: int = 32,
     max_dev: float = None,
     model = BCPolicy, 
+    seed: int = 1337,
+    wosac_eval: bool = False,
+    wosac_eval_frequency: int = 500,
 ):
+    seed_everything(seed)
+
     output_sizes = get_output_sizes(dynamics_model)
     run = wandb.init(
         project="delta_bc_corl_26",
@@ -731,6 +832,7 @@ def finetune(
             "init_checkpoint": ckpt_path,
             "catk_top_k": top_k,
             "catk_max_dev": max_dev,
+            "seed": seed,
         },
     )
     # Apply CLI overrides to wandb config
@@ -780,6 +882,14 @@ def finetune(
     val_env = load_env("puffer_drive", val_args)
     val_driver_env = val_env.driver_env
 
+    # WOSAC realism eval env (opt-in): separate control_wosac/PufferEnv-backed env
+    wosac_vecenv = wosac_evaluator = wosac_args = None
+    if wosac_eval:
+        wosac_args = build_wosac_env_args(dynamics_model)
+        wosac_vecenv = load_env("puffer_drive", wosac_args)
+        wosac_evaluator = WOSACEvaluator(wosac_args)
+        wosac_evaluator.mode = "bc_policy"
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Device: {device}")
 
@@ -819,6 +929,7 @@ def finetune(
 
     # Early stopping state (tracked in units of eval checks, not epochs)
     best_val_loss = float("inf")
+    best_wosac_score = float("-inf")
     val_patience_counter = 0
     stop_training = False
 
@@ -899,6 +1010,17 @@ def finetune(
                 )
                 stop_training = True
 
+        # ------------------------------------------------------------------
+        # Periodic WOSAC realism check (opt-in, own cadence)
+        # ------------------------------------------------------------------
+        if wosac_eval and (epoch % wosac_eval_frequency == 0 or stop_training):
+            wosac_score = run_wosac_eval(policy, wosac_vecenv, wosac_evaluator, wosac_args)
+            if wosac_score is not None:
+                if wosac_score > best_wosac_score:
+                    best_wosac_score = wosac_score
+                    val_patience_counter = 0  # WOSAC improvement also resets early-stopping patience
+                wandb.log({"wosac/best_realism_meta_score": best_wosac_score})
+
         print(f"Epoch {epoch + 1}/{epochs}: loss={avg_loss:.4f}  best={best_avg_loss:.4f}")
 
         # Periodic checkpoint save (overwrites previous)
@@ -910,6 +1032,7 @@ def finetune(
                 "train_loss": last_train_loss,
                 "val_loss": last_val_loss,
                 "epoch": epoch + 1,
+                "wosac_realism_score": best_wosac_score if wosac_eval else None,
             }
             save_checkpoint(checkpoint_path, policy, periodic_metrics)
             print(f"  [checkpoint] saved at epoch {epoch + 1} -> {checkpoint_path}")
@@ -935,6 +1058,7 @@ def finetune(
         "val_accuracy": last_val_accuracy,
         "train_loss": last_train_loss,
         "val_loss": last_val_loss,
+        "wosac_realism_score": best_wosac_score if wosac_eval else None,
     }
 
     save_checkpoint(checkpoint_path, policy, checkpoint_metrics)
@@ -946,10 +1070,14 @@ def finetune(
     )
     wandb.summary["best_avg_loss"] = best_avg_loss
     wandb.summary["best_val_loss"] = best_val_loss
+    if wosac_eval:
+        wandb.summary["best_wosac_realism_score"] = best_wosac_score
     wandb.summary.update({"checkpoint_metrics/" + k: v for k, v in checkpoint_metrics.items()})
 
     env.close()
     val_env.close()
+    if wosac_vecenv is not None:
+        wosac_vecenv.close()
     wandb.finish()
 
 
@@ -967,7 +1095,12 @@ def train(
     topk: int = 64,
     t_min: int = None,
     model = BCPolicy,
+    seed: int = 1337,
+    wosac_eval: bool = False,
+    wosac_eval_frequency: int = 500,
 ):
+    seed_everything(seed)
+
     output_sizes = get_output_sizes(dynamics_model)
     if teacher_labels is not None and dynamics_model != "delta_local":
         raise ValueError("SMART distillation is only supported for delta_local dynamics")
@@ -986,7 +1119,13 @@ def train(
     run = wandb.init(
         project="delta_bc_corl_26",
         tags=["bc_policy", dynamics_model] + (["smart_distill"] if teacher_labels else []),
-        config={**TRAIN_DEFAULTS, "dynamics_model": dynamics_model, "output_sizes": output_sizes, **teacher_config},
+        config={
+            **TRAIN_DEFAULTS,
+            "dynamics_model": dynamics_model,
+            "output_sizes": output_sizes,
+            "seed": seed,
+            **teacher_config,
+        },
     )
 
     # Apply CLI overrides to wandb config
@@ -1034,6 +1173,14 @@ def train(
     val_args["env"]["map_dir"] = "/spicy/validation"
     val_env = load_env("puffer_drive", val_args)
     val_driver_env = val_env.driver_env
+
+    # WOSAC realism eval env (opt-in): separate control_wosac/PufferEnv-backed env
+    wosac_vecenv = wosac_evaluator = wosac_args = None
+    if wosac_eval:
+        wosac_args = build_wosac_env_args(dynamics_model)
+        wosac_vecenv = load_env("puffer_drive", wosac_args)
+        wosac_evaluator = WOSACEvaluator(wosac_args)
+        wosac_evaluator.mode = "bc_policy"
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Device: {device}")
@@ -1085,6 +1232,7 @@ def train(
 
     # Early stopping state (tracked in units of eval checks, not epochs)
     best_val_loss = float("inf")
+    best_wosac_score = float("-inf")
     val_patience_counter = 0
     stop_training = False
 
@@ -1184,6 +1332,17 @@ def train(
                 )
                 stop_training = True
 
+        # ------------------------------------------------------------------
+        # Periodic WOSAC realism check (opt-in, own cadence)
+        # ------------------------------------------------------------------
+        if wosac_eval and (epoch % wosac_eval_frequency == 0 or stop_training):
+            wosac_score = run_wosac_eval(policy, wosac_vecenv, wosac_evaluator, wosac_args)
+            if wosac_score is not None:
+                if wosac_score > best_wosac_score:
+                    best_wosac_score = wosac_score
+                    val_patience_counter = 0  # WOSAC improvement also resets early-stopping patience
+                wandb.log({"wosac/best_realism_meta_score": best_wosac_score})
+
         print(f"Epoch {epoch + 1}/{epochs}: loss={avg_loss:.4f}  best={best_avg_loss:.4f}")
 
         # Periodic checkpoint save (overwrites previous)
@@ -1195,6 +1354,7 @@ def train(
                 "train_loss": last_train_loss,
                 "val_loss": last_val_loss,
                 "epoch": epoch + 1,
+                "wosac_realism_score": best_wosac_score if wosac_eval else None,
             }
             save_checkpoint(checkpoint_path, policy, periodic_metrics)
             print(f"  [checkpoint] saved at epoch {epoch + 1} -> {checkpoint_path}")
@@ -1221,6 +1381,7 @@ def train(
         "train_accuracy": last_train_accuracy,
         "train_loss": last_train_loss,
         "val_loss": last_val_loss,
+        "wosac_realism_score": best_wosac_score if wosac_eval else None,
     }
 
     save_checkpoint(checkpoint_path, policy, checkpoint_metrics)
@@ -1232,6 +1393,8 @@ def train(
     )
     wandb.summary["best_avg_loss"] = best_avg_loss
     wandb.summary["best_val_loss"] = best_val_loss
+    if wosac_eval:
+        wandb.summary["best_wosac_realism_score"] = best_wosac_score
     wandb.summary.update({"checkpoint_metrics/" + k: v for k, v in checkpoint_metrics.items()})
 
     save_action_distribution_plot(
@@ -1252,6 +1415,8 @@ def train(
 
     env.close()
     val_env.close()
+    if wosac_vecenv is not None:
+        wosac_vecenv.close()
     wandb.finish()
 
 
@@ -1268,6 +1433,14 @@ def parse_args():
     ]:
         p = sub.add_parser(name, help=help_text)
         p.add_argument("--dynamics", choices=["classic", "delta_local"], default="delta_local")
+        p.add_argument("--seed", type=int, default=1337, help="Seed for reproducibility (weight init, data shuffling)")
+        p.add_argument("--wosac-eval", action="store_true", help="Periodically score the policy with WOSAC realism metrics")
+        p.add_argument(
+            "--wosac-eval-frequency",
+            type=int,
+            default=500,
+            help="Epochs between WOSAC realism checks (only used with --wosac-eval)",
+        )
         if name == "train":
             p.add_argument("--map-dir", type=str, default=None, help="Override map_dir")
             p.add_argument("--num-maps", type=int, default=None, help="Override num_maps")
@@ -1284,6 +1457,14 @@ def parse_args():
 
     p = sub.add_parser("finetune", help="CAT-K closed-loop finetuning of a BC checkpoint (delta_local only)")
     p.add_argument("--dynamics", choices=["delta_local"], default="delta_local")
+    p.add_argument("--seed", type=int, default=1337, help="Seed for reproducibility (weight init, data shuffling)")
+    p.add_argument("--wosac-eval", action="store_true", help="Periodically score the policy with WOSAC realism metrics")
+    p.add_argument(
+        "--wosac-eval-frequency",
+        type=int,
+        default=500,
+        help="Epochs between WOSAC realism checks (only used with --wosac-eval)",
+    )
     p.add_argument("--ckpt", type=str, required=True, help="BC checkpoint to finetune")
     p.add_argument("--map-dir", type=str, default=None, help="Override map_dir")
     p.add_argument("--num-maps", type=int, default=None, help="Override num_maps")
@@ -1313,6 +1494,9 @@ if __name__ == "__main__":
             topk=args.topk,
             t_min=args.t_min,
             model=BCMixerPolicy if args.model == "BCMixerPolicy" else BCPolicy,
+            seed=args.seed,
+            wosac_eval=args.wosac_eval,
+            wosac_eval_frequency=args.wosac_eval_frequency,
         )
 
     elif args.mode == "finetune":
@@ -1325,6 +1509,9 @@ if __name__ == "__main__":
             top_k=args.top_k,
             max_dev=args.max_dev,
             model=BCMixerPolicy if args.model == "BCMixerPolicy" else BCPolicy,
+            seed=args.seed,
+            wosac_eval=args.wosac_eval,
+            wosac_eval_frequency=args.wosac_eval_frequency,
         )
 
     elif args.mode == "multi":
@@ -1334,4 +1521,7 @@ if __name__ == "__main__":
                 dynamics_model=args.dynamics,
                 map_dir=args.map_dir,
                 num_maps_override=n,
+                seed=args.seed,
+                wosac_eval=args.wosac_eval,
+                wosac_eval_frequency=args.wosac_eval_frequency,
             )

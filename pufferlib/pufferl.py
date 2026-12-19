@@ -145,7 +145,6 @@ def _logratio_adaptive_regularization_weights(
 
     As temperature -> inf, recovers the fixed prior weights.
     """
-    breakpoint()
     logratios = torch.stack((bc_logratio, pid_logratio), dim=-1).clamp(max=math.log(ratio_clip))
     available = torch.stack((torch.ones_like(valid_pid_targets), valid_pid_targets), dim=-1)
     scores = (logratios / temperature + prior_weights.clamp_min(1e-8).log())
