@@ -286,6 +286,7 @@ enum {
     NAVI_PID_DIAG_DESIRED_SPEED,  // desired speed (m/s)
     NAVI_PID_DIAG_GAP_ERROR,      // bumper gap - desired gap to the lead (m), NaN without a lead
     NAVI_PID_DIAG_LEAD_SPEED_GAP, // lead speed - ego speed (m/s), NaN without a lead
+    NAVI_PID_DIAG_YAW_RATE,       // realized yaw rate from the previous dynamics step (rad/s)
     NAVI_PID_DIAGNOSTICS
 };
 
@@ -401,6 +402,7 @@ struct Entity {
     float prev_action_dy;
     float prev_action_dyaw;
     float jerk_yaw;
+    float yaw_rate; // realized yaw rate from the most recent dynamics step (rad/s)
 };
 
 void free_entity(Entity *entity) {
@@ -1024,6 +1026,7 @@ void set_start_position(Drive *env) {
         e->jerk_long = 0.0f;
         e->jerk_lat = 0.0f;
         e->steering_angle = 0.0f;
+        e->yaw_rate = 0.0f;
         e->wheelbase = e->length;
         // Initialize prev_action_* from the agent's actual starting motion so the
         // kinematic constraints don't artificially throttle step 1.
@@ -2245,6 +2248,7 @@ void move_dynamics(Drive *env, int action_idx, int agent_idx) {
         agent->heading_y = sinf(heading);
         agent->vx = new_vx;
         agent->vy = new_vy;
+        agent->yaw_rate = yaw_rate;
 
     } else if (env->dynamics_model == DELTA_LOCAL) {
         float action_dx, action_dy, action_dyaw;
@@ -2331,6 +2335,7 @@ void move_dynamics(Drive *env, int action_idx, int agent_idx) {
         agent->heading_y = sinf(agent->heading);
         agent->vx = global_dx / env->dt;
         agent->vy = global_dy / env->dt;
+        agent->yaw_rate = action_dyaw / env->dt;
     } else {
         // JERK dynamics model
         // Extract action components
@@ -2430,6 +2435,7 @@ void move_dynamics(Drive *env, int action_idx, int agent_idx) {
         agent->vx = v_new * agent->heading_x;
         agent->vy = v_new * agent->heading_y;
         agent->steering_angle = new_steering_angle;
+        agent->yaw_rate = theta / env->dt;
     }
 
     return;

@@ -216,6 +216,8 @@ static NaviPIDAction navi_pid_action(Drive *env, int agent_idx, bool refresh_nav
     float *diag = agent->navi_pid_diag;
     for (int i = 0; i < NAVI_PID_DIAGNOSTICS; i++)
         diag[i] = NAN;
+    // Realized yaw rate from the agent's last dynamics step, regardless of which controller drives it.
+    diag[NAVI_PID_DIAG_YAW_RATE] = agent->yaw_rate;
     if (agent->stopped) {
         if (env->action_type == 1)
             return (NaviPIDAction){.continuous = {0}};

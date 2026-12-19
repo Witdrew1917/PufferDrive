@@ -68,6 +68,7 @@ NAVI_PID_DIAGNOSTIC_NAMES = (
     "pid_desired_speed",
     "pid_gap_error",
     "pid_lead_speed_gap",
+    "pid_yaw_rate",
 )
 
 
