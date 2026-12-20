@@ -286,7 +286,8 @@ enum {
     NAVI_PID_DIAG_DESIRED_SPEED,  // desired speed (m/s)
     NAVI_PID_DIAG_GAP_ERROR,      // bumper gap - desired gap to the lead (m), NaN without a lead
     NAVI_PID_DIAG_LEAD_SPEED_GAP, // lead speed - ego speed (m/s), NaN without a lead
-    NAVI_PID_DIAG_YAW_RATE,       // realized yaw rate from the previous dynamics step (rad/s)
+    NAVI_PID_DIAG_YAW_RATE,       // realized yaw rate from the latest dynamics step (rad/s); recorded for
+                                  // every agent regardless of controller/PID-anchor status (NaN if removed/invalid)
     NAVI_PID_DIAGNOSTICS
 };
 
@@ -2568,6 +2569,13 @@ void compute_observations(Drive *env) {
         Entity *ego_entity = &env->entities[env->active_agent_indices[i]];
         if (ego_entity->type > 3)
             break;
+
+        // Realized yaw rate is a property of the agent's own dynamics, not of the NaviPID controller,
+        // so record it for every agent regardless of which controller drives it or whether PID-anchor
+        // regularization is enabled. This overrides whatever write_pid_anchor() set for this slot above.
+        ego_entity->navi_pid_diag[NAVI_PID_DIAG_YAW_RATE] =
+            (!ego_entity->removed && ego_entity->valid && ego_entity->x != INVALID_POSITION) ? ego_entity->yaw_rate
+                                                                                              : NAN;
 
         float cos_heading = ego_entity->heading_x;
         float sin_heading = ego_entity->heading_y;
