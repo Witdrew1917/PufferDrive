@@ -44,6 +44,16 @@ class WOSACEvaluator:
         self.device = config.get("train", {}).get("device", "cuda")
         self.eval_mode = config.get("eval", {}).get("wosac_eval_mode", "policy")
 
+        # Optional diagnostic: how far is the (delta_local) simulated trajectory from what a
+        # unicycle-constrained vehicle could actually track in one fixed step? Off by default
+        # since it requires acados and is not scoped for full WOSAC-batch-scale performance.
+        # See pufferlib/ocean/benchmark/unicycle_feasibility.py.
+        self.unicycle_feasibility_check = config.get("eval", {}).get("wosac_unicycle_feasibility_check", False)
+        self.unicycle_feasibility_dt = config.get("eval", {}).get("wosac_unicycle_dt", 0.1)
+        self.unicycle_feasibility_v_max = config.get("eval", {}).get("wosac_unicycle_v_max", 10.0)
+        self.unicycle_feasibility_omega_max = config.get("eval", {}).get("wosac_unicycle_omega_max", 20.0)
+        self._unicycle_feasibility_solver = None
+
         wosac_metrics_path = os.path.join(os.path.dirname(__file__), "wosac.ini")
         self.metrics_config = configparser.ConfigParser()
         self.metrics_config.read(wosac_metrics_path)
@@ -416,6 +426,14 @@ class WOSACEvaluator:
             eval_sim_x, eval_sim_y, eval_ref_x, eval_ref_y, eval_ref_valid
         )
 
+        # Optional diagnostic: unicycle kinematic-feasibility residual of the simulated
+        # (delta_local) trajectories. Not included in the scoring meta-metric.
+        unicycle_feasibility_columns = {}
+        if self.unicycle_feasibility_check:
+            unicycle_feasibility_columns = self._compute_unicycle_feasibility_columns(
+                eval_sim_x, eval_sim_y, eval_sim_heading, eval_ref_valid, eval_dones
+            )
+
         # Log-likelihood metrics
         # Kinematic features log-likelihoods
         min_val, max_val, num_bins, additive_smoothing, independent_timesteps = self._get_histogram_params(
@@ -628,6 +646,7 @@ class WOSACEvaluator:
                 "likelihood_collision_indication": collision_log_likelihood,
                 "likelihood_distance_to_road_edge": distance_to_road_edge_log_likelihood,
                 "likelihood_offroad_indication": offroad_log_likelihood,
+                **unicycle_feasibility_columns,
             }
         )
 
@@ -683,6 +702,54 @@ class WOSACEvaluator:
             return aggregate_metrics
         else:
             return df_scene_level
+
+    def _compute_unicycle_feasibility_columns(self, sim_x, sim_y, sim_heading, ref_valid, dones):
+        """Diagnostic: how far is the simulated trajectory from one-step unicycle-feasible motion?
+
+        For every consecutive pair of simulated states, solves for the control a
+        unicycle-constrained vehicle would need to best reach the next simulated state
+        in one fixed step, and returns the residual distance. Not part of the WOSAC
+        realism meta-score (same precedent as `ade`/`min_ade`).
+
+        Args:
+            sim_x, sim_y, sim_heading: shape (n_agents, n_rollouts, n_steps)
+            ref_valid: shape (n_agents, 1, n_steps)
+            dones: shape (n_agents, n_rollouts, n_steps)
+
+        Returns:
+            Dict with "unicycle_residual_mean" and "unicycle_residual_max", each shape (n_agents,).
+        """
+        from pufferlib.ocean.benchmark import unicycle_feasibility
+
+        if self._unicycle_feasibility_solver is None:
+            self._unicycle_feasibility_solver = unicycle_feasibility.UnicycleFeasibilitySolver(
+                dt=self.unicycle_feasibility_dt,
+                v_max=self.unicycle_feasibility_v_max,
+                omega_max=self.unicycle_feasibility_omega_max,
+            )
+
+        residuals = unicycle_feasibility.compute_feasibility_residuals(
+            sim_x, sim_y, sim_heading, solver=self._unicycle_feasibility_solver
+        )  # (n_agents, n_rollouts, n_steps - 1)
+
+        valid_transition = ref_valid[:, :, :-1] & ref_valid[:, :, 1:]
+        if self.filter_out_post_done:
+            valid_transition = valid_transition & ~dones[:, :, :-1]
+        valid_transition = valid_transition & np.isfinite(residuals)
+
+        residuals_filled = np.where(valid_transition, residuals, 0.0)
+        counts = np.sum(valid_transition, axis=2)
+        residual_mean_per_rollout = np.sum(residuals_filled, axis=2) / np.maximum(counts, 1)  # (n_agents, n_rollouts)
+        residual_mean = residual_mean_per_rollout.mean(axis=-1)  # (n_agents,)
+
+        residual_max_per_rollout = np.where(valid_transition, residuals, -np.inf).max(axis=2)
+        residual_max_per_rollout = np.where(np.isfinite(residual_max_per_rollout), residual_max_per_rollout, 0.0)
+        residual_max = residual_max_per_rollout.mean(axis=-1)  # (n_agents,)
+
+        return {
+            "unicycle_residual_mean": residual_mean,
+            "unicycle_residual_max": residual_max,
+        }
 
     def _quick_sanity_check(self, gt_trajectories, simulated_trajectories, agent_idx=None, max_agents_to_plot=10):
         if agent_idx is None:

@@ -67,6 +67,11 @@ WOSAC_METRICS = [
     "likelihood_time_to_collision",
     "likelihood_distance_to_road_edge",
     "likelihood_offroad_indication",
+    # Optional diagnostic (off by default, see eval.wosac-unicycle-feasibility-check):
+    # how far the simulated (delta_local) trajectory is from one-step unicycle-feasible
+    # motion. Not part of the realism meta-score.
+    "unicycle_residual_mean",
+    "unicycle_residual_max",
 ]
 
 
@@ -131,6 +136,14 @@ def make_wosac_config(cpt_config, dataset_root: str, overrides=None):
         wosac_eval_mode="policy",
         backend="PufferEnv",
         map_dir=f"{dataset_root}/{WOSAC_MAP_DIR}",
+        # Optional diagnostic, off by default: unicycle kinematic-feasibility residual of
+        # the simulated (delta_local) trajectories. Requires acados; see
+        # pufferlib/ocean/benchmark/unicycle_feasibility.py. Enable per-run via
+        # --eval.wosac-unicycle-feasibility-check=True in a batch description file.
+        wosac_unicycle_feasibility_check=False,
+        wosac_unicycle_dt=0.1,
+        wosac_unicycle_v_max=10.0,
+        wosac_unicycle_omega_max=20.0,
     )
     if overrides:
         apply_overrides(config, overrides, cpt_config)

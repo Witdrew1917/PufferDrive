@@ -1,0 +1,7 @@
+# Pilot run for the unicycle kinematic-feasibility diagnostic
+# (pufferlib/ocean/benchmark/unicycle_feasibility.py). Requires acados +
+# acados_template to be installed (see docs/src/wosac.md). Keeps scenario
+# count, rollout count, and the controlled-agent batch small since the
+# diagnostic solves one acados NLP per simulated transition and is only
+# scoped for pilot-scale runs, not full WOSAC-batch-scale performance.
+experiments/distinctive-jazz-3/unreg_delta_50k_maps.pt --eval.wosac-unicycle-feasibility-check=True --eval.wosac-target-scenarios=2 --eval.wosac-num-rollouts=2 --eval.wosac-max-batches=1 --eval.wosac-batch-size=4 --env.num-agents=40

@@ -104,6 +104,27 @@ id       : (num_agents, num_rollouts, 81)
 
 For large splits, `--simulated-file` also accepts a directory of `.npz` chunks (as written by the CAT-K `pufferdrive_export` script). Each chunk holds `x`, `y`, `z`, `heading` of shape `(n, num_rollouts, 81)` plus `id` and `scenario_id` of shape `(n,)`, with every scenario contained in a single chunk; `dones` is assumed all False. Chunks are read one at a time and only the evaluated agents are kept in memory.
 
+## Unicycle kinematic-feasibility diagnostic (optional)
+
+Policies are typically trained with `env.dynamics_model = "delta_local"`, where each action is applied directly as a state delta `(dx, dy, dtheta)` — the simulator does not enforce that this delta is reachable by a vehicle with bounded forward speed and yaw rate over one fixed timestep. `WOSACEvaluator` can optionally report, for every consecutive pair of states in a `delta_local` policy's own simulated trajectory, how far that transition is from the closest state a unicycle-constrained vehicle (bounded `v`, `omega`) could reach in one fixed step. This is purely a diagnostic — it is **not** included in `realism_meta_score`, following the same precedent as `ade`/`min_ade`.
+
+This is implemented in `pufferlib/ocean/benchmark/unicycle_feasibility.py` and solves a small one-step optimal-control problem (horizon = 1) with [acados](https://docs.acados.org/) via `acados_template`, which requires a real acados C-toolchain build (`ACADOS_SOURCE_DIR` + `pip install acados_template`) — not a plain `pip install`. It is off by default and scoped for small, pilot-scale runs: it solves one acados NLP per (agent, rollout, step) transition in a plain Python loop (no batching across problems), so it is not expected to be fast at full WOSAC-batch scale.
+
+Enable it via the `[eval]` config:
+
+```ini
+[eval]
+wosac_unicycle_feasibility_check = True  # requires acados + acados_template
+wosac_unicycle_dt = 0.1       # must match the simulation step
+wosac_unicycle_v_max = 10.0   # forward speed bound (m/s)
+wosac_unicycle_omega_max = 20.0  # yaw rate bound (rad/s)
+```
+
+or per-run via `scripts/analyze/analyze_batched_wosac.py` batch-description overrides, e.g.
+`--eval.wosac-unicycle-feasibility-check=True`. See
+`scripts/analyze/batch_descriptions/unicycle_feasibility_pilot.txt` for a small pilot example.
+When enabled, the per-agent results gain two extra diagnostic columns:
+`unicycle_residual_mean` and `unicycle_residual_max`.
 
 ## Useful links
 
