@@ -86,6 +86,7 @@ TRAIN_DEFAULTS = {
     "resample_every_n_epochs": 1,  # Resample after k full passes through the dataset
     "epochs": 5000,
     "num_maps": NUM_MAPS,
+    "num_agents": 128,
     "eval_frequency": 100,  # Validation dataset
     "val_patience": 100,  # Stop if val loss doesn't improve for this many eval checks
     "weight_decay": 1e-4,
@@ -376,7 +377,7 @@ def get_output_sizes(dynamics_model):
     raise ValueError(f"Unknown dynamics model: {dynamics_model}")
 
 
-def build_env_args(dynamics_model, num_maps):
+def build_env_args(dynamics_model, num_maps, num_agents=128):
     args = load_config("puffer_drive")
     args["vec"]["backend"] = "Serial"
     args["env"]["num_maps"] = num_maps
@@ -389,7 +390,7 @@ def build_env_args(dynamics_model, num_maps):
     args["env"]["lambda_value"] = 0.0
     args["env"]["control_mode"] = "control_sdc_only"
     args["env"]["episode_length"] = 91
-    args["env"]["num_agents"] = 128
+    args["env"]["num_agents"] = num_agents
     return args
 
 
@@ -1117,6 +1118,7 @@ def train(
     dynamics_model: str,
     map_dir: str = None,
     num_maps_override: int = None,
+    num_agents_override: int = None,
     teacher_labels: str = None,
     teacher_val_labels: str = None,
     alpha: float = 0.0,
@@ -1162,6 +1164,8 @@ def train(
     # Apply CLI overrides to wandb config
     if num_maps_override is not None:
         wandb.config.update({"num_maps": num_maps_override}, allow_val_change=True)
+    if num_agents_override is not None:
+        wandb.config.update({"num_agents": num_agents_override}, allow_val_change=True)
     if map_dir is not None:
         wandb.config.update({"map_dir": map_dir}, allow_val_change=True)
 
@@ -1173,6 +1177,7 @@ def train(
     resample_every = config.resample_every_n_epochs
     epochs = config.epochs
     num_maps = config.num_maps
+    num_agents = getattr(config, "num_agents", 128)
     eval_frequency = config.eval_frequency
     val_patience = config.val_patience
     weight_decay = config.weight_decay
@@ -1183,11 +1188,12 @@ def train(
 
     print(
         f"dynamics={dynamics_model}  lr={lr}  hidden={hidden_size}  num_maps={num_maps}  "
-        f"batch={batch_size}  resample_every={resample_every}  val_patience={val_patience}"
+        f"num_agents={num_agents}  batch={batch_size}  resample_every={resample_every}  "
+        f"val_patience={val_patience}"
     )
 
     # Train env
-    args = build_env_args(dynamics_model, num_maps=num_maps)
+    args = build_env_args(dynamics_model, num_maps=num_maps, num_agents=num_agents)
     if hasattr(config, "map_dir") and config.map_dir is not None:
         args["env"]["map_dir"] = config.map_dir
 
@@ -1244,6 +1250,12 @@ def train(
 
     # Train data
     dataset = load_data(driver_env, distiller, min_step=min_step)
+    if len(dataset) < batch_size:
+        raise ValueError(
+            f"Resampled dataset has {len(dataset)} samples, which is smaller than batch_size={batch_size}. "
+            f"Increase num_agents (currently {num_agents}) so episode_length * num_agents comfortably "
+            f"exceeds batch_size after invalid-step filtering, or lower batch_size."
+        )
     minibatches = len(dataset) // batch_size
     dataloader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
     data_iter = iter(dataloader)
@@ -1270,6 +1282,13 @@ def train(
     for epoch in range(epochs):
         if epoch > 0 and epoch % resample_every == 0:
             dataset = load_data(driver_env, distiller, min_step=min_step)
+            if len(dataset) < batch_size:
+                raise ValueError(
+                    f"Resampled dataset has {len(dataset)} samples, which is smaller than "
+                    f"batch_size={batch_size}. Increase num_agents (currently {num_agents}) or "
+                    f"lower batch_size."
+                )
+            minibatches = len(dataset) // batch_size
             dataloader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
             data_iter = iter(dataloader)
 
@@ -1475,6 +1494,12 @@ def parse_args():
         if name == "train":
             p.add_argument("--map-dir", type=str, default=None, help="Override map_dir")
             p.add_argument("--num-maps", type=int, default=None, help="Override num_maps")
+            p.add_argument(
+                "--num-agents",
+                type=int,
+                default=None,
+                help="Override num_agents (concurrently loaded agents; bounds samples per resample)",
+            )
             p.add_argument("--val-patience", type=int, default=None, help="Override val_patience")
             p.add_argument("--teacher-labels", type=str, default=None, help="SMART label cache (train maps)")
             p.add_argument("--teacher-val-labels", type=str, default=None, help="SMART label cache (val maps)")
@@ -1524,6 +1549,7 @@ if __name__ == "__main__":
             dynamics_model=args.dynamics,
             map_dir=args.map_dir,
             num_maps_override=args.num_maps,
+            num_agents_override=args.num_agents,
             teacher_labels=args.teacher_labels,
             teacher_val_labels=args.teacher_val_labels,
             alpha=args.alpha,
