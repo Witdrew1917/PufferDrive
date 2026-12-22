@@ -37,21 +37,14 @@ Available maps:
 
 We provide a PufferDrive implementation of the Waymo Open Sim Agents Challenge (WOSAC) for fast, easy evaluation of how well your trained agent matches distributional properties of human behavior.
 
-```bash
-puffer eval puffer_drive --eval.wosac-realism-eval True
-```
-
-Add `--load-model-path <path_to_checkpoint>.pt` to score a trained policy, instead of a random baseline.
+The `[eval]` section in `drive.ini` controls `wosac_realism_eval`, and training will automatically run this eval periodically (see `eval_interval` in `drive.ini`) and log results to W&B. To run it once against a saved checkpoint without a full training loop, use the standalone `WOSACEvaluator` directly, e.g. via `scripts/analyze/analyze_wosac.py` (set `LOAD_MODEL_PATH`/`SCALING_CHECKPOINTS_PATH` at the top of the script).
 
 See [the WOSAC benchmark page](wosac.md) for the metric pipeline and all the details.
 
 ## Human-compatibility benchmark 🤝
 
-You may be interested in how compatible your agent is with human partners. For this purpose, we support an eval where your policy only controls the self-driving car (SDC). The rest of the agents in the scene are stepped using the logs. While it is not a perfect eval since the human partners here are static, it will still give you a sense of how closely aligned your agent's behavior is to how people drive. You can run it like this:
+You may be interested in how compatible your agent is with human partners. For this purpose, we support an eval where your policy only controls the self-driving car (SDC). The rest of the agents in the scene are stepped using the logs. While it is not a perfect eval since the human partners here are static, it will still give you a sense of how closely aligned your agent's behavior is to how people drive.
 
-```bash
-puffer eval puffer_drive --eval.human-replay-eval True --load-model-path <path_to_checkpoint>.pt
-```
+The `[eval]` section controls `human_replay_eval`, and training will automatically run this eval periodically and log results to W&B (see `eval_interval` in `drive.ini`). During this evaluation the self-driving car (SDC) is controlled by your policy while other agents replay log trajectories. To run it once against a saved checkpoint outside of training, use `scripts/analyze/analyze_single_cpt.py`, which drives the same `Evaluator`/`CheckpointEvaluator` logic for a single checkpoint in both self-play and human-replay modes with video rendering (set `CPT_PATH` at the top of the script).
 
-During this evaluation the self-driving car (SDC) is controlled by your policy while other agents replay log trajectories.
-The evaluation prints aggregate score and collision metrics. Rendering is enabled by default and saves the rollout video in the current directory; set `--eval.render-human-replay-eval False` to collect metrics without rendering.
+> **Note:** `puffer eval puffer_drive` only runs the self-play render loop (useful for visually inspecting a policy, including targeting a specific scenario via `--eval.render-select-mode scenario_id --eval.render-target-scenario-id <id>`). It does not dispatch WOSAC or human-replay evaluation; use the periodic training eval or the scripts above for those.

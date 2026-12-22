@@ -45,6 +45,8 @@ OTHER_METRICS = (
     "likelihood_time_to_collision",
     "likelihood_distance_to_road_edge",
     "likelihood_offroad_indication",
+    "unicycle_residual_mean",
+    "unicycle_residual_max",
 )
 LATEX_ESCAPES = {
     "\\": r"\textbackslash{}",

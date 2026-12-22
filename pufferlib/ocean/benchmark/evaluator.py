@@ -1,6 +1,8 @@
 """WOSAC evaluation class for PufferDrive."""
 
 import copy
+import shutil
+import tempfile
 import torch
 import numpy as np
 import pandas as pd
@@ -12,6 +14,53 @@ from tqdm import tqdm
 import configparser
 import os
 import pufferlib
+
+
+def find_map_index_for_scenario(map_dir, scenario_id, max_maps=None):
+    """Scan map_XXX.bin headers in map_dir for one whose scenario id (the first 16 bytes of the
+    file, see drive.py's save_map_binary) matches scenario_id.
+
+    Maps are read directly from disk rather than through a loaded env, since any given eval env
+    pool only ever instantiates a (possibly random) subset of map_dir's maps.
+
+    Args:
+        map_dir: Directory containing map_000.bin, map_001.bin, ... files.
+        scenario_id: Target scenario id string to find.
+        max_maps: Optional cap on how many maps to scan; scans until the first missing
+            map_XXX.bin file if not given.
+
+    Returns:
+        int: Pool index of the matching map, or None if not found.
+    """
+    target = scenario_id.encode("utf-8")
+    i = 0
+    while max_maps is None or i < max_maps:
+        path = os.path.join(map_dir, f"map_{i:03d}.bin")
+        if not os.path.exists(path):
+            break
+        with open(path, "rb") as f:
+            header = f.read(16)
+        if header.rstrip(b"\x00") == target:
+            return i
+        i += 1
+    return None
+
+
+def stage_single_scenario_map_dir(map_dir, map_index):
+    """Create a temp dir containing only map_dir's map at map_index, staged as map_000.bin, so an
+    env created against it with num_maps=1 deterministically loads that single scenario.
+
+    Returns the tempfile.TemporaryDirectory; keep a reference alive for as long as the staged env
+    is in use (its contents are removed once it is garbage-collected).
+    """
+    stage_dir = tempfile.TemporaryDirectory(prefix="drive_scenario_render_")
+    source = os.path.abspath(os.path.join(map_dir, f"map_{map_index:03d}.bin"))
+    target = os.path.join(stage_dir.name, "map_000.bin")
+    try:
+        os.symlink(source, target)
+    except OSError:
+        shutil.copy2(source, target)
+    return stage_dir
 
 # WOSAC eval
 from pufferlib.ocean.benchmark import metrics
@@ -661,34 +710,30 @@ class WOSACEvaluator:
         df_scene_level["num_agents_per_scene"] = df.groupby("scenario_id").size()
         df_scene_level = df_scene_level.round(3)
 
-        # Get group summary metrics
-        kinematic_metrics = np.mean(
+        # Get group summary metrics, per scenario (row-wise mean of each category's sub-likelihoods).
+        df_scene_level["kinematic_metrics"] = df_scene_level[
             [
-                df_scene_level["likelihood_linear_speed"],
-                df_scene_level["likelihood_linear_acceleration"],
-                df_scene_level["likelihood_angular_speed"],
-                df_scene_level["likelihood_angular_acceleration"],
+                "likelihood_linear_speed",
+                "likelihood_linear_acceleration",
+                "likelihood_angular_speed",
+                "likelihood_angular_acceleration",
             ]
-        )
+        ].mean(axis=1)
 
-        interactive_metrics = np.mean(
+        df_scene_level["interactive_metrics"] = df_scene_level[
             [
-                df_scene_level["likelihood_collision_indication"],
-                df_scene_level["likelihood_distance_to_nearest_object"],
-                df_scene_level["likelihood_time_to_collision"],
+                "likelihood_collision_indication",
+                "likelihood_distance_to_nearest_object",
+                "likelihood_time_to_collision",
             ]
-        )
+        ].mean(axis=1)
 
-        map_metrics = np.mean(
+        df_scene_level["map_based_metrics"] = df_scene_level[
             [
-                df_scene_level["likelihood_distance_to_road_edge"],
-                df_scene_level["likelihood_offroad_indication"],
+                "likelihood_distance_to_road_edge",
+                "likelihood_offroad_indication",
             ]
-        )
-
-        df_scene_level["kinematic_metrics"] = kinematic_metrics
-        df_scene_level["interactive_metrics"] = interactive_metrics
-        df_scene_level["map_based_metrics"] = map_metrics
+        ].mean(axis=1)
 
         # Safety: drop the last scenario (potentially incomplete) from the scene-level results
         if last_scenario_id in df_scene_level.index:
@@ -885,6 +930,7 @@ class Evaluator:
     RENDER_RANDOM = "random"
     RENDER_WORST_SCORE = "worst_score"
     RENDER_WORST_COLLISION = "worst_collision"
+    RENDER_SCENARIO_ID = "scenario_id"
 
     def __init__(self, configs, logger=None):
         self.configs = configs
@@ -906,7 +952,7 @@ class Evaluator:
         eval_config["env"]["termination_mode"] = 1  # Important to ensure correct statistics
         backend = eval_config["eval"].get("backend", "PufferEnv")
         eval_config["env"]["map_dir"] = eval_config["eval"]["map_dir"]
-        eval_config["env"]["num_maps"] = 200  # Interactive validation set
+        eval_config["env"]["num_maps"] = eval_config["eval"].get("num_eval_maps", 200)
         eval_config["env"]["num_agents"] = eval_config["eval"]["num_eval_agents"]
         eval_config["env"]["episode_length"] = 130
         eval_config["vec"] = dict(backend=backend, num_envs=1)
@@ -929,16 +975,44 @@ class Evaluator:
             1.0 if self.configs["eval"].get("sp_mask_goal", False) else 0.0
         )
         self.render_select_mode = self.configs["eval"]["render_select_mode"]
+        self.render_target_scenario_id = self.configs["eval"].get("render_target_scenario_id", "") or None
         self.render_sp_rollout = self.configs["eval"]["render_self_play_eval"]
         self.render_hr_rollout = self.configs["eval"]["render_human_replay_eval"]
 
-    def select_render_env(self, env_logs):
+        # Scenario-id targeting: the eval env pool only ever instantiates a (possibly random)
+        # subset of map_dir's maps, so just enlarging the pool doesn't guarantee the target
+        # scenario is loaded. Find it directly on disk and stage a dedicated single-scenario env
+        # for whichever rollout(s) are being rendered.
+        self._scenario_stage_dirs = []
+        if self.render_select_mode == self.RENDER_SCENARIO_ID and self.render_target_scenario_id:
+            base_map_dir = eval_config["env"]["map_dir"]
+            map_index = find_map_index_for_scenario(base_map_dir, self.render_target_scenario_id)
+            if map_index is None:
+                print(
+                    f"Warning: render_target_scenario_id '{self.render_target_scenario_id}' not found "
+                    f"in {base_map_dir}; falling back to the normal eval scenario pool (env 0)."
+                )
+            else:
+                if self.render_sp_rollout:
+                    stage_dir = stage_single_scenario_map_dir(base_map_dir, map_index)
+                    self._scenario_stage_dirs.append(stage_dir)
+                    self.sp_eval_config["env"]["map_dir"] = stage_dir.name
+                    self.sp_eval_config["env"]["num_maps"] = 1
+                if self.render_hr_rollout:
+                    stage_dir = stage_single_scenario_map_dir(base_map_dir, map_index)
+                    self._scenario_stage_dirs.append(stage_dir)
+                    self.hr_eval_config["env"]["map_dir"] = stage_dir.name
+                    self.hr_eval_config["env"]["num_maps"] = 1
+
+    def select_render_env(self, env_logs, scenario_ids=None):
         """Select which environment to render based on per-env rollout statistics.
         Args:
             env_logs: List of dicts, one per environment. Each dict contains
                 aggregated agent statistics (score, collision_rate, offroad_rate, etc.)
                 with 'n' being the number of controlled agents in that env.
                 Empty dicts indicate no data was collected for that env.
+            scenario_ids: Optional list of scenario id strings, one per environment
+                (same order/length as env_logs). Required for RENDER_SCENARIO_ID mode.
 
         Returns:
             int: Index of the environment to render.
@@ -948,6 +1022,14 @@ class Evaluator:
             return 0
         if mode == self.RENDER_RANDOM:
             return np.random.randint(len(env_logs))
+        if mode == self.RENDER_SCENARIO_ID:
+            target = self.render_target_scenario_id
+            if target and scenario_ids:
+                for i, scenario_id in enumerate(scenario_ids):
+                    if scenario_id == target:
+                        return i
+                print(f"Warning: render_target_scenario_id '{target}' not found among loaded eval scenarios; defaulting to env 0.")
+            return 0
 
         populated = [(i, log) for i, log in enumerate(env_logs) if log]
 
@@ -971,14 +1053,18 @@ class Evaluator:
         render_eval = self.render_sp_rollout if mode == "self_play" else self.render_hr_rollout
         driver = env.driver_env
 
-        needs_stats_first = render_eval and self.render_select_mode not in (self.RENDER_FIRST, self.RENDER_RANDOM)
+        needs_stats_first = render_eval and self.render_select_mode not in (
+            self.RENDER_FIRST,
+            self.RENDER_RANDOM,
+            self.RENDER_SCENARIO_ID,
+        )
 
         if needs_stats_first:
             env_logs = self._run_rollout(policy, env, per_env_logs=True)
-            render_env_idx = self.select_render_env(env_logs)
+            render_env_idx = self.select_render_env(env_logs, scenario_ids=driver.scenario_ids)
 
         else:
-            render_env_idx = self.select_render_env([{}] * driver.num_envs)
+            render_env_idx = self.select_render_env([{}] * driver.num_envs, scenario_ids=driver.scenario_ids)
 
         env_statistics = self._run_rollout(
             policy,

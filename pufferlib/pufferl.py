@@ -1674,131 +1674,85 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
 
 
 def eval(env_name, args=None, vecenv=None, policy=None):
-    """Evaluate a policy."""
+    """Evaluate a policy by rendering rollouts live.
+
+    Rendering selection is controlled by the [eval] render_select_mode / render_target_scenario_id
+    config: "first" (env 0), "random", or "scenario_id" (a specific scenario, located on disk and
+    staged into a dedicated single-scenario env so it is guaranteed to load).
+    """
 
     args = args or load_config(env_name)
     args["env"]["termination_mode"] = 0
 
-    wosac_enabled = args["eval"]["wosac_realism_eval"]
+    backend = args["vec"]["backend"]
+    if backend != "PufferEnv":
+        backend = "Serial"
+    args["vec"] = dict(backend=backend, num_envs=1)
 
-    if wosac_enabled:
-        args["env"]["map_dir"] = args["eval"]["wosac_map_dir"]
-        dataset_name = args["env"]["map_dir"].split("/")[-1]
+    render_select_mode = args["eval"].get("render_select_mode", "first")
+    render_target_scenario_id = args["eval"].get("render_target_scenario_id", "") or None
+    scenario_stage_dir = None  # keep the staged temp dir alive for the env's lifetime
 
-        print(f"Running WOSAC realism evaluation with {dataset_name} dataset.\n")
-        from pufferlib.ocean.benchmark.evaluator import WOSACEvaluator
+    if render_select_mode == "scenario_id" and render_target_scenario_id:
+        from pufferlib.ocean.benchmark.evaluator import find_map_index_for_scenario, stage_single_scenario_map_dir
 
-        backend = args["eval"]["backend"]
-        assert backend == "PufferEnv" or not wosac_enabled, "WOSAC evaluation only supports PufferEnv backend."
-
-        # Configure environment for WOSAC
-        args["vec"] = dict(backend=backend, num_envs=1)
-        args["env"]["init_mode"] = args["eval"]["wosac_init_mode"]
-        args["env"]["control_mode"] = args["eval"]["wosac_control_mode"]
-        args["env"]["init_steps"] = args["eval"]["wosac_init_steps"]
-        args["env"]["goal_behavior"] = args["eval"]["wosac_goal_behavior"]
-        args["env"]["goal_radius"] = args["eval"]["wosac_goal_radius"]
-
-        # Batch size configuration
-        num_scenes_per_batch = args["eval"]["wosac_batch_size"]
-        args["env"]["num_agents"] = num_scenes_per_batch * 10
-        args["env"]["num_maps"] = args["eval"]["wosac_scenario_pool_size"]
-
-        # Create environment and policy
-        vecenv = vecenv or load_env(env_name, args)
-        policy = policy or load_policy(args, vecenv, env_name)
-
-        # Make eval class instance
-        evaluator = WOSACEvaluator(args)
-
-        # Obtain scores
-        df_results = evaluator.evaluate(args, vecenv, policy)
-
-        # Average results over scenarios
-        results_dict = df_results.mean().to_dict()
-        results_dict["total_num_agents"] = df_results["num_agents_per_scene"].sum()
-        results_dict["total_unique_scenarios"] = df_results.index.unique().shape[0]
-        results_dict["realism_meta_score_std"] = df_results["realism_meta_score"].std()
-        results_dict = {k: v.item() if hasattr(v, "item") else v for k, v in results_dict.items()}
-
-        import json
-
-        print("\nWOSAC_METRICS_START")
-        print(json.dumps(results_dict))
-        print("WOSAC_METRICS_END")
-        vecenv.close()
-        return results_dict
-
-    elif args["eval"].get("human_replay_eval", False):
-        from pufferlib.ocean.benchmark.evaluator import Evaluator
-
-        evaluator = Evaluator(args)
-        evaluator.hr_env = vecenv or load_env(env_name, evaluator.hr_eval_config)
-        try:
-            policy = policy or load_policy(args, evaluator.hr_env, env_name)
-            evaluator.rollout(policy, mode="human_replay")
-        finally:
-            evaluator.hr_env.driver_env.stop_recorder(0)
-            evaluator.hr_env.close()
-
-        results = evaluator.collect_stats()
-        import json
-
-        print("\nHUMAN_REPLAY_METRICS_START")
-        print(json.dumps(results))
-        print("HUMAN_REPLAY_METRICS_END")
-        return results
-
-    else:  # Standard evaluation: Render
-        backend = args["vec"]["backend"]
-        if backend != "PufferEnv":
-            backend = "Serial"
-
-        args["vec"] = dict(backend=backend, num_envs=1)
-
-        # Create environment and policy
-        vecenv = vecenv or load_env(env_name, args)
-        policy = policy or load_policy(args, vecenv, env_name)
-
-        # Reset environment
-        ob, info = vecenv.reset()
-        driver = vecenv.driver_env
-        num_agents = vecenv.observation_space.shape[0]
-        device = args["train"]["device"]
-
-        state = {}
-        if args["train"]["use_rnn"]:
-            state = dict(
-                lstm_h=torch.zeros(num_agents, policy.hidden_size, device=device),
-                lstm_c=torch.zeros(num_agents, policy.hidden_size, device=device),
+        map_dir = args["env"]["map_dir"]
+        map_index = find_map_index_for_scenario(map_dir, render_target_scenario_id)
+        if map_index is None:
+            print(
+                f"Warning: render_target_scenario_id '{render_target_scenario_id}' not found in "
+                f"{map_dir}; rendering env 0 of the configured map pool instead."
             )
+        else:
+            scenario_stage_dir = stage_single_scenario_map_dir(map_dir, map_index)
+            args["env"]["map_dir"] = scenario_stage_dir.name
+            args["env"]["num_maps"] = 1
+
+    # Create environment and policy
+    vecenv = vecenv or load_env(env_name, args)
+    policy = policy or load_policy(args, vecenv, env_name)
+
+    # Reset environment
+    ob, info = vecenv.reset()
+    driver = vecenv.driver_env
+    num_agents = vecenv.observation_space.shape[0]
+    device = args["train"]["device"]
+
+    render_env_idx = np.random.randint(driver.num_envs) if render_select_mode == "random" else 0
+
+    state = {}
+    if args["train"]["use_rnn"]:
+        state = dict(
+            lstm_h=torch.zeros(num_agents, policy.hidden_size, device=device),
+            lstm_c=torch.zeros(num_agents, policy.hidden_size, device=device),
+        )
+
+    if driver.render_mode == 1:
+        max_frames = 91
+        frame_count = 0
+
+    while True:
+        driver.render(env_idx=render_env_idx)
+
+        with torch.no_grad():
+            ob = torch.as_tensor(ob).to(device)
+            logits, value = policy.forward_eval(ob, state)
+
+            action, logprob, _ = pufferlib.pytorch.sample_logits(logits)
+
+            action = action.cpu().numpy().reshape(vecenv.action_space.shape)
+
+        if isinstance(logits, torch.distributions.Normal):
+            action = np.clip(action, vecenv.action_space.low, vecenv.action_space.high)
+
+        ob, reward, terminal, truncated, info = vecenv.step(action)
 
         if driver.render_mode == 1:
-            max_frames = 91
-            frame_count = 0
+            frame_count += 1
+            if frame_count >= max_frames or terminal.all() or truncated.all():
+                break
 
-        while True:
-            driver.render(env_idx=0)
-
-            with torch.no_grad():
-                ob = torch.as_tensor(ob).to(device)
-                logits, value = policy.forward_eval(ob, state)
-
-                action, logprob, _ = pufferlib.pytorch.sample_logits(logits)
-
-                action = action.cpu().numpy().reshape(vecenv.action_space.shape)
-
-            if isinstance(logits, torch.distributions.Normal):
-                action = np.clip(action, vecenv.action_space.low, vecenv.action_space.high)
-
-            ob, reward, terminal, truncated, info = vecenv.step(action)
-
-            if driver.render_mode == 1:
-                frame_count += 1
-                if frame_count >= max_frames or terminal.all() or truncated.all():
-                    break
-
-        vecenv.close()
+    vecenv.close()
 
 
 def verify(env_name, args=None, vecenv=None):

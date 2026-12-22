@@ -15,11 +15,13 @@ _Illustration of WOSAC implementation in PufferDrive (RHS) vs. the original chal
 
 ### Running a single evaluation from a checkpoint
 
-The `[eval]` section in `drive.ini` contains all relevant configurations. To run the WOSAC eval once:
+The `[eval]` section in `drive.ini` contains all relevant configurations. `wosac_realism_eval` is run automatically as part of training's periodic evaluation (see `eval_interval` in `drive.ini`) and logged to W&B. To run the WOSAC eval once against a saved checkpoint without a full training loop, use the standalone `WOSACEvaluator` directly via `scripts/analyze/analyze_wosac.py` (set `LOAD_MODEL_PATH`/`SCALING_CHECKPOINTS_PATH` at the top of the script):
 
 ```bash
-puffer eval puffer_drive --eval.wosac-realism-eval True --load-model-path <your-trained-policy>.pt
+python scripts/analyze/analyze_wosac.py
 ```
+
+> **Note:** `puffer eval puffer_drive` only runs the self-play render loop and does not dispatch the WOSAC evaluator; use training's periodic eval or the script above instead.
 
 The default configs aim to emulate the WOSAC settings as closely as possible, but you can adjust them:
 
